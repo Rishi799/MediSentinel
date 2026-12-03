@@ -1,4 +1,7 @@
-"""Read-only monitoring for extraction, risk scores, signals and overrides."""
+"""Explore alert patterns, rule coverage and adverse-reaction signals."""
+
+from datetime import date, timedelta
+
 import altair as alt
 import pandas as pd
 import streamlit as st
@@ -7,58 +10,43 @@ from app import analytics_queries as queries
 from app import session, ui
 
 conn = session.require_login()
-ui.page_header("", "Analytics", "Track FDA-derived rules, model scores, adverse-event signals and overrides.")
+ui.page_header("Surveillance", "Analytics", "Monitor alert patterns, safety rules and adverse-reaction signals.")
 
-rule_rows = queries.rule_totals(conn)
-totals = queries.alert_totals(conn)
-override_rate = totals["overridden"] / totals["total"] if totals["total"] else 0
-with st.container(border=True, key="card_1"):
-    interaction, contra, signals, override = st.columns(4)
-    for col, row in zip((interaction, contra), rule_rows):
-        with col:
-            ui.kpi(f"{row['kind']} rules", row["total"],
-                   f"{row['total'] - row['learned']:,} curated · {row['learned']:,} FDA-derived")
-    with signals:
-        ui.kpi("Adverse signals", totals["signals"], "Medicine–reaction pairs")
-    with override:
-        ui.kpi("Override rate", f"{override_rate:.1%}",
-               f"{totals['overridden']:,} of {totals['total']:,} alerts")
-
-severity_order = list(ui.SEVERITY_STYLE) + ["Unknown"]
+severity_order = ["Major", "Moderate", "Minor", "Unclassified"]
 severity_color = alt.Color(
-    "severity:N", title="Severity",
-    scale=alt.Scale(domain=severity_order,
-                    range=[style["color"] for style in ui.SEVERITY_STYLE.values()] + ["#64748B"]),
+    "severity:N", title=None,
+    scale=alt.Scale(domain=severity_order, range=[item["color"] for item in ui.SEVERITY_STYLE.values()]
+                    + ["#607782"]),
     legend=alt.Legend(orient="top"),
 )
-axis = alt.Axis(minExtent=41)
-chart_font = "Inter, system-ui, sans-serif"
 
 
-def chart_card(key, title, caption, rows, make_chart, empty):
-    with st.container(border=True, key=key):
-        st.markdown(f"##### {title}")
+def chart_panel(key, title, caption, rows, make_chart, empty):
+    with st.container(border=True, key=f"panel_{key}"):
+        st.subheader(title)
         st.caption(caption)
-        frame = pd.DataFrame(rows)
-        if rows:
-            chart = (make_chart(frame).properties(height=228, background="#FFFFFF")
-                     .configure(font=chart_font)
-                     .configure_axis(labelFont=chart_font, titleFont=chart_font, gridColor="#E2E8F0")
-                     .configure_legend(labelFont=chart_font, titleFont=chart_font)
-                     .configure_view(stroke=None))
-            st.altair_chart(chart, theme=None, width="stretch", alt=title)
-        else:
+        if not rows:
             st.info(empty)
-        with st.expander("Show data"):
-            st.dataframe(frame, hide_index=True, width="stretch", alt=f"{title} data")
+            return
+        frame = pd.DataFrame(rows)
+        if "severity" in frame:
+            frame["severity"] = frame["severity"].map(ui.severity_label)
+        chart = (
+            make_chart(frame).properties(height=238)
+            .configure_axis(gridColor="#e6eef2").configure_view(stroke=None)
+        )
+        st.altair_chart(chart, width="stretch", alt=title)
+        with st.expander("View chart data"):
+            st.dataframe(frame, hide_index=True, width="stretch", alt=f"{title} source data")
+            st.download_button("Download CSV", frame.to_csv(index=False), f"medisentinel-{key}.csv",
+                               "text/csv", key=f"download_{key}", on_click="ignore",
+                               icon=":material/download:")
 
 
 def learned_chart(data):
-    upper = max(1, int(data.groupby("kind")["rules"].sum().max()))
     return alt.Chart(data).mark_bar().encode(
-        x=alt.X("kind:N", title="Rule type", axis=alt.Axis(labelAngle=0, minExtent=38)),
-        y=alt.Y("sum(rules):Q", title="FDA-derived rules", scale=alt.Scale(domain=[0, upper]),
-                axis=alt.Axis(format="d", tickMinStep=1, minExtent=41)),
+        x=alt.X("kind:N", title=None, axis=alt.Axis(labelAngle=0)),
+        y=alt.Y("sum(rules):Q", title="Rules", axis=alt.Axis(format="d", tickMinStep=1)),
         color=severity_color,
         tooltip=["kind:N", "severity:N", alt.Tooltip("sum(rules):Q", title="Rules")],
     )
@@ -68,11 +56,9 @@ def risk_chart(data):
     data = data.astype({"lower": float, "upper": float})
     return alt.Chart(data).mark_bar().encode(
         x=alt.X("lower:Q", bin=alt.Bin(binned=True, step=0.1), title="Model score",
-                scale=alt.Scale(domain=[0, 1]),
-                axis=alt.Axis(values=[i / 10 for i in range(11)], format=".0%", minExtent=38,
-                              labelOverlap="greedy")),
-        x2=alt.X2("upper:Q"),
-        y=alt.Y("alerts:Q", stack="zero", title="Alerts", axis=alt.Axis(tickMinStep=1, minExtent=41)),
+                scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(format=".0%", tickCount=6)),
+        x2="upper:Q",
+        y=alt.Y("alerts:Q", stack="zero", title="Alerts", axis=alt.Axis(tickMinStep=1)),
         color=severity_color,
         tooltip=[alt.Tooltip("lower:Q", title="From", format=".0%"),
                  alt.Tooltip("upper:Q", title="To", format=".0%"), "severity:N", "alerts:Q"],
@@ -80,56 +66,73 @@ def risk_chart(data):
 
 
 def signal_chart(data):
-    return alt.Chart(data).mark_circle(size=86, opacity=0.85).encode(
-        x=alt.X("reports:Q", title="Report count", axis=axis),
-        y=alt.Y("prr:Q", title="Proportional reporting ratio", axis=axis),
+    return alt.Chart(data).mark_circle(size=122, opacity=0.88).encode(
+        x=alt.X("reports:Q", title="Report count"),
+        y=alt.Y("prr:Q", title="Proportional reporting ratio"),
         color=alt.Color("band:N", title="PRR",
-                        scale=alt.Scale(domain=["Above 2", "2 or below"], range=["#0E7A5C", "#64748B"]),
+                        scale=alt.Scale(domain=["Above 2", "2 or below"], range=[ui.CHART_TEAL, "#607782"]),
                         legend=alt.Legend(orient="top")),
-        tooltip=["medicine:N", "reaction:N", "reports:Q", alt.Tooltip("prr:Q", format=".2f")],
+        tooltip=[alt.Tooltip("medicine:N", title="Medicine"), alt.Tooltip("reaction:N", title="Reaction"),
+                 alt.Tooltip("reports:Q", title="Reports"), alt.Tooltip("prr:Q", title="PRR", format=".2f")],
     )
 
 
 def department_chart(data):
     return alt.Chart(data).mark_bar().encode(
-        x=alt.X("sum(alerts):Q", title="Alerts", axis=alt.Axis(tickMinStep=1, minExtent=38)),
-        y=alt.Y("department:N", sort="-x", title="Specialty",
-                axis=alt.Axis(labelLimit=170, minExtent=94)),
+        x=alt.X("sum(alerts):Q", title="Alerts", axis=alt.Axis(tickMinStep=1)),
+        y=alt.Y("department:N", sort="-x", title=None, axis=alt.Axis(labelLimit=170)),
         color=severity_color,
-        tooltip=["department:N", "severity:N", alt.Tooltip("sum(alerts):Q", title="Alerts")],
+        tooltip=[alt.Tooltip("department:N", title="Specialty"), "severity:N",
+                 alt.Tooltip("sum(alerts):Q", title="Alerts")],
     )
 
 
-left, right = st.columns(2)
-with left:
-    learned_caption = ("Rules with a source label, grouped by severity and rule type."
-                       if any(row["learned"] for row in rule_rows)
-                       else "No FDA-derived rules have been loaded into PostgreSQL.")
-    chart_card("card_2", "Rules learned from FDA labels", learned_caption,
-               queries.learned_by_severity(conn), learned_chart, "No rule counts are available.")
-with right:
-    chart_card("card_3", "Risk distribution",
-               f"{totals['scored']:,} scored alerts, grouped in ten-point bands by severity.",
-               queries.risk_distribution(conn), risk_chart, "No alerts have been scored.")
-left, right = st.columns(2)
-with left:
-    chart_card("card_4", "Signal map",
-               "Each point is a medicine–reaction pair. PRR values above 2 are highlighted.",
-               queries.signal_map(conn), signal_chart, "No signals with PRR and report counts are available.")
-with right:
-    chart_card("card_5", "Alerts by department",
-               "Alert counts by the prescribing doctor's specialty and alert severity.",
-               queries.alerts_by_department(conn), department_chart, "No alerts are available.")
+alerts_tab, rules_tab, signals_tab = st.tabs(
+    ["Alert patterns", "Rule coverage", "Signal map"], key="analytics_tab", on_change="rerun",
+)
 
-with st.container(border=True, key="card_6"):
-    st.markdown("##### Override audit")
-    st.caption("Up to 20 overridden alerts, ordered by descending alert ID, with the recorded reason.")
-    overrides = queries.recent_overrides(conn)
-    if overrides:
-        frame = pd.DataFrame(overrides)
-        frame = frame[["alert_id", "patient", "medication", "severity", "override_reason", "created_at"]]
-        st.dataframe(frame, hide_index=True, width="stretch", alt="Latest overridden alerts",
-                     column_config={"alert_id": "Alert #", "override_reason": "Reason",
-                                    "created_at": "Alert raised"})
-    else:
-        st.info("No alerts have been overridden.")
+if alerts_tab.open:
+    with alerts_tab:
+        period = st.segmented_control(
+            "Date range", ["All time", "Last 30 days", "Last 90 days"], default="All time", key="analytics_period",
+        )
+        days = {"Last 30 days": 30, "Last 90 days": 90}.get(period)
+        since = date.today() - timedelta(days=days - 1) if days else None
+        totals = queries.alert_totals(conn, since)
+        override_rate = totals["overridden"] / totals["total"] if totals["total"] else 0
+        ui.kpi_grid([
+            ("Alerts raised", totals["total"], "In the selected date range", "accent"),
+            ("Scored alerts", totals["scored"], "With a saved model score"),
+            ("Override rate", f"{override_rate:.1%}", f"{totals['overridden']:,} alerts overridden"),
+        ])
+        left, right = st.columns(2, gap="medium")
+        with left:
+            chart_panel("risk_distribution", "Model score distribution",
+                        "Saved report-seriousness scores grouped by database rule severity.",
+                        queries.risk_distribution(conn, since), risk_chart, "No scores in this date range.")
+        with right:
+            chart_panel("department_activity", "Alerts by specialty",
+                        "Alert counts by the prescribing doctor’s specialty.",
+                        queries.alerts_by_department(conn, since), department_chart, "No alerts in this date range.")
+        st.page_link("pages/3_Alerts.py", label="Open safety alerts and override history",
+                     icon=":material/arrow_forward:")
+
+if rules_tab.open:
+    with rules_tab:
+        rules = queries.rule_totals(conn)
+        ui.kpi_grid([
+            (f"{row['kind']} rules", row["total"],
+             f"{row['learned']:,} with an FDA label · {row['total'] - row['learned']:,} without") for row in rules
+        ])
+        chart_panel("rules_by_severity", "FDA-linked rules by severity",
+                    "A rule is FDA-linked when it has a stored source label ID.",
+                    queries.learned_by_severity(conn) if any(row["learned"] for row in rules) else [],
+                    learned_chart, "No rules with a source label ID are currently loaded.")
+
+if signals_tab.open:
+    with signals_tab:
+        chart_panel("signal_map", "Adverse-reaction signal map",
+                    "Each point is a medicine–reaction pair. PRR values above 2 are highlighted.",
+                    queries.signal_map(conn), signal_chart, "No signals have both a PRR and a report count.")
+        st.caption("PRR measures disproportionality in reporting. It does not establish event incidence or causality.")
+        st.page_link("pages/4_Drug_Safety.py", label="Explore drug safety data", icon=":material/arrow_forward:")

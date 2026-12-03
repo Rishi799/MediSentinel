@@ -1,4 +1,4 @@
-"""Dashboard: headline numbers, active alerts by type and severity, latest activity."""
+"""Clinical overview with an alert queue and recent prescribing activity."""
 
 import altair as alt
 import pandas as pd
@@ -8,97 +8,113 @@ from app import session, ui
 from medisentinel import db
 
 conn = session.require_login()
-role = session.get_role()
 
-ui.page_header("📊", "Dashboard", "Live overview of patients, prescriptions and medication-safety alerts.")
-
+ui.dashboard_header()
 counts = db.dashboard_counts(conn)
+ui.kpi_grid([
+    ("Active alerts", counts["active_alerts"], f"{counts['major_alerts']:,} major", "critical"),
+    ("Patients", counts["patients"], "Registered records", "accent"),
+    ("Prescriptions", counts["prescriptions"], f"{counts['doctors']:,} prescribers"),
+    ("Medication catalogue", counts["medications"], "Medication records"),
+    ("Overrides", counts["overridden_alerts"], "Alerts with an override"),
+])
 
-high_risk = conn.execute("SELECT count(*) AS n FROM Alert_Log WHERE risk_score >= %s",
-                         (0.66,)).fetchone()["n"]
-
-c1, c2, c3, c4, c5, c6 = st.columns(6)
-with c1:
-    ui.kpi("Patients", counts["patients"], "registered", tone="accent")
-with c2:
-    ui.kpi("Prescriptions", counts["prescriptions"], f"by {counts['doctors']} doctors")
-with c3:
-    ui.kpi("Active alerts", counts["active_alerts"], f"{counts['major_alerts']} major", tone="critical")
-with c4:
-    ui.kpi("Overridden", counts["overridden_alerts"], "with a recorded reason")
-with c5:
-    ui.kpi("Medicines", counts["medications"], "in the catalogue")
-with c6:
-    ui.kpi("High-risk alerts", high_risk, "score ≥ 66%", tone="critical")
-
-if role in ("doctor", "admin"):
-    st.write("")
-    a1, a2, a3, _ = st.columns([1, 1, 1, 2])
-    a1.page_link("pages/1_Patients.py", label="Register a patient", icon=":material/person_add:")
-    a2.page_link("pages/2_Prescriptions.py", label="New prescription", icon=":material/add_circle:")
-    a3.page_link("pages/3_Alerts.py", label="Review alerts", icon=":material/notifications_active:")
-
-st.write("")
-left, right = st.columns([1.25, 1], gap="large")
-
-with left:
-    with st.container(border=True):
-        st.markdown("##### Active alerts by type and severity")
-        breakdown = db.alert_breakdown(conn)
-        if not breakdown:
-            st.success("No active alerts.", icon=":material/check_circle:")
-        else:
-            df = pd.DataFrame(breakdown)
-            df["Type"] = df["alert_type"].map(ui.ALERT_TYPE_LABEL).fillna(df["alert_type"])
-            df["Severity"] = df["severity"].str.capitalize()
-            order = ["Major", "Moderate", "Minor"]
-            chart = (
-                alt.Chart(df)
-                .mark_bar(cornerRadiusEnd=4, stroke="#FFFFFF", strokeWidth=2, height=26)
-                .encode(
-                    y=alt.Y("Type:N", title=None, sort="-x", axis=alt.Axis(labelFontSize=12, labelLimit=180)),
-                    x=alt.X("sum(n):Q", title="Active alerts", axis=alt.Axis(tickMinStep=1, grid=True,
-                                                                            gridColor="#E2E8F0")),
-                    color=alt.Color("Severity:N", sort=order,
-                                    scale=alt.Scale(domain=order, range=[ui.SEVERITY_STYLE[s.upper()]["color"]
-                                                                         for s in order]),
-                                    legend=alt.Legend(orient="top", title=None)),
-                    order=alt.Order("severity_rank:Q"),
-                    tooltip=[alt.Tooltip("Type:N"), alt.Tooltip("Severity:N"), alt.Tooltip("n:Q", title="Alerts")],
-                )
-                .transform_calculate(severity_rank="indexof(['Major','Moderate','Minor'], datum.Severity)")
-                .properties(height=200)
-                .configure_view(stroke=None)
-            )
-            st.altair_chart(chart, width="stretch")
-            st.caption("Each alert was written by the database trigger when the medicine was prescribed.")
-
-with right:
-    with st.container(border=True):
-        st.markdown("##### Latest active alerts")
-        latest = db.get_active_alerts(conn)[:4]
-        if not latest:
-            st.success("Nothing needs attention.", icon=":material/check_circle:")
-        for alert in latest:
-            ui.alert_card(alert, meta=f"{alert['patient']} · {alert['created_at']:%d %b %Y, %H:%M}")
-        if latest:
-            st.page_link("pages/3_Alerts.py", label="See all alerts", icon=":material/arrow_forward:")
-
-with st.container(border=True):
-    st.markdown("##### Recent prescriptions")
-    recent = db.recent_prescriptions(conn, limit=8)
-    if not recent:
-        st.info("No prescriptions yet.")
+with st.container(horizontal=True, gap="small"):
+    st.page_link("pages/3_Alerts.py", label="Open alert queue", icon=":material/notifications_active:")
+    if session.can_write():
+        if st.button("New prescription", type="primary", icon=":material/add:"):
+            session.open_page("2_Prescriptions", tab="New prescription")
+        if st.button("Register patient", icon=":material/person_add:"):
+            session.open_page("1_Patients", tab="Register patient")
     else:
-        st.dataframe(
-            pd.DataFrame(recent)[["prescription_id", "prescribed_date", "patient", "doctor", "medicines",
-                                  "alerts", "status"]],
-            hide_index=True, width="stretch",
-            column_config={
-                "prescription_id": st.column_config.NumberColumn("Rx #", format="%d", width="small"),
-                "prescribed_date": st.column_config.DateColumn("Date", format="DD MMM YYYY"),
-                "patient": "Patient", "doctor": "Doctor",
-                "medicines": st.column_config.TextColumn("Medicines", width="large"),
-                "alerts": st.column_config.NumberColumn("Alerts raised", format="%d", width="small"),
-                "status": "Status",
-            })
+        st.page_link("pages/2_Prescriptions.py", label="Prescription history", icon=":material/receipt_long:")
+
+activity, queue = st.columns([1.55, 1], gap="medium")
+with activity:
+    with st.container(border=True, key="panel_activity"):
+        trend_tab, breakdown_tab = st.tabs(["Activity trend", "Alert breakdown"])
+        with trend_tab:
+            st.subheader("Prescribing activity")
+            weeks = st.segmented_control("Time window", [4, 8, 12], default=12,
+                                         format_func=lambda count: f"{count} weeks", label_visibility="collapsed")
+            frame = pd.DataFrame(db.weekly_activity(conn, weeks or 12))
+            if frame[["prescriptions", "alerts"]].to_numpy().any():
+                frame["week"] = pd.to_datetime(frame["week"])
+                data = frame.melt("week", var_name="Activity", value_name="Count")
+                data["Activity"] = data["Activity"].str.capitalize()
+                chart = (
+                    alt.Chart(data)
+                    .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+                    .encode(
+                        x=alt.X("week:O", timeUnit="yearmonthdate", title=None,
+                                axis=alt.Axis(format="%d %b", labelAngle=0, labelOverlap="greedy")),
+                        xOffset="Activity:N",
+                        y=alt.Y("Count:Q", title=None, axis=alt.Axis(tickMinStep=1, gridColor="#e6eef2")),
+                        color=alt.Color("Activity:N", title=None,
+                                        scale=alt.Scale(domain=["Prescriptions", "Alerts"],
+                                                        range=[ui.CHART_TEAL, "#b9576a"]),
+                                        legend=alt.Legend(orient="top")),
+                        tooltip=[alt.Tooltip("week:T", title="Week of", format="%d %b %Y"), "Activity:N", "Count:Q"],
+                    )
+                    .properties(height=231, background="#ffffff")
+                    .configure_view(stroke=None)
+                )
+                st.altair_chart(chart, width="stretch", theme=None, alt="Weekly prescription and alert counts")
+            else:
+                st.info("No prescriptions or alerts in this time window.")
+            st.caption("Weekly totals based on the prescription date and the date each alert was raised.")
+        with breakdown_tab:
+            st.subheader("Active alerts by type and severity")
+            totals = db.alert_breakdown(conn)
+            if totals:
+                frame = pd.DataFrame(totals)
+                frame["Type"] = frame["alert_type"].map(ui.ALERT_TYPE_LABEL).fillna(frame["alert_type"]).fillna("Other")
+                frame["Severity"] = frame["severity"].map(ui.severity_label)
+                chart = (
+                    alt.Chart(frame)
+                    .mark_bar()
+                    .encode(
+                        y=alt.Y("Type:N", title=None, sort="-x"),
+                        x=alt.X("sum(n):Q", title="Active alerts", axis=alt.Axis(tickMinStep=1)),
+                        color=alt.Color(
+                            "Severity:N", title=None,
+                            scale=alt.Scale(
+                                domain=["Major", "Moderate", "Minor", "Unclassified"],
+                                range=[item["color"] for item in ui.SEVERITY_STYLE.values()] + ["#607782"],
+                            ),
+                            legend=alt.Legend(orient="top"),
+                        ),
+                        tooltip=["Type:N", "Severity:N", alt.Tooltip("sum(n):Q", title="Alerts")],
+                    )
+                    .properties(height=195, background="#ffffff")
+                    .configure_view(stroke=None)
+                )
+                st.altair_chart(chart, width="stretch", theme=None, alt="Active alerts by type and severity")
+            else:
+                st.info("No active alerts to display.")
+
+
+with queue:
+    with st.container(border=True, key="panel_priority_queue"):
+        st.subheader("Priority queue")
+        if counts["high_risk_alerts"]:
+            st.caption(f"{counts['high_risk_alerts']:,} active alerts with a model score of 66% or higher.")
+        alerts = db.get_active_alerts(conn, limit=3, priority=True)
+        for alert in alerts:
+            ui.alert_card(alert, meta=f"{alert['patient']} · Rx #{alert['prescription_id']}")
+            if st.button(f"Review alert #{alert['alert_id']}", key=f"dashboard_alert_{alert['alert_id']}",
+                         icon=":material/arrow_forward:", type="tertiary"):
+                session.open_page("3_Alerts", alert_id=alert["alert_id"])
+        if not alerts:
+            st.success("The active alert queue is clear.")
+
+with st.container(border=True, key="panel_recent_rx"):
+    title, action = st.columns([3, 1], vertical_alignment="center")
+    title.subheader("Recent prescriptions")
+    if action.button("View history", icon=":material/arrow_forward:", width="stretch"):
+        session.open_page("2_Prescriptions", tab="History")
+    recent = db.recent_prescriptions(conn, limit=8)
+    if recent:
+        ui.prescription_table(recent, height="auto")
+    else:
+        st.info("No prescriptions have been recorded.")

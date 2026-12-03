@@ -5,6 +5,7 @@ from html import escape
 import psycopg
 import streamlit as st
 
+from app import ui
 from medisentinel import db
 
 # Keys used in st.session_state
@@ -82,6 +83,9 @@ def login(username: str, password: str) -> tuple[bool, str | None]:
     if not clean_user or not password:
         return False, "Please enter both username and password."
 
+    if clean_user not in db.ROLES:
+        return False, "Invalid username or password"
+
     try:
         conn = db.connect(clean_user, password)
         role = db.role_of(conn)
@@ -104,9 +108,8 @@ def logout(rerun: bool = True) -> None:
             conn.close()
         except Exception:
             pass
-    st.session_state[SESSION_CONN] = None
-    st.session_state[SESSION_ROLE] = None
-    st.session_state[SESSION_USERNAME] = None
+    st.session_state.clear()
+    init_session()
     if rerun:
         st.rerun()
 
@@ -133,23 +136,31 @@ def require_role(*roles: str):
     return conn
 
 
+def open_page(page, **context):
+    """Pass selected records to another page in the current login session."""
+    st.session_state["workspace_navigation"] = (page, context)
+    st.switch_page(f"pages/{page}.py")
+
+
+def page_context(page):
+    pending = st.session_state.get("workspace_navigation")
+    if pending and pending[0] == page:
+        return st.session_state.pop("workspace_navigation")[1]
+    return {}
+
+
 def render_sidebar_status() -> None:
-    """Render consistent session info and a logout button in the Streamlit sidebar."""
+    """Show the current role and sign-out action."""
     if not is_logged_in():
         return
     role = get_role()
     user = get_username()
-    role_icon = {"doctor": "🩺", "pharmacist": "💊", "admin": "⚙️"}.get(role or "", "👤")
-    access = "Read-only access" if role == "pharmacist" else "Read & write access"
+    label = ui.ROLE_LABEL.get(role, "Workspace user")
+    initials = {"doctor": "DR", "pharmacist": "PH", "admin": "AD"}.get(role, "MS")
     with st.sidebar:
-        st.markdown(
-            f'<div style="background:#13304D;border:1px solid #1E3A5F;border-radius:12px;'
-            f'padding:0.75rem 0.9rem;margin:0.4rem 0 0.6rem 0">'
-            f'<div style="font-size:0.72rem;color:#94A3B8;text-transform:uppercase;letter-spacing:0.05em">'
-            f'Signed in</div>'
-            f'<div style="font-weight:700;color:#F8FAFC;margin-top:0.15rem">{role_icon} '
-            f'{escape((role or "user").capitalize())}</div>'
-            f'<div style="font-size:0.82rem;color:#CBD5E1">{escape(user or "")} · {access}</div></div>',
-            unsafe_allow_html=True)
+        st.html(
+            f'<div class="ms-account"><span class="ms-avatar" aria-hidden="true">{initials}</span>'
+            f'<div><b>{label}</b><small>{escape(user or "")}</small></div></div>'
+        )
         if st.button("Log out", key="sidebar_logout_button", icon=":material/logout:", width="stretch"):
             logout()

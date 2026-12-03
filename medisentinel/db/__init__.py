@@ -14,6 +14,15 @@ from medisentinel import config
 ROLES = {"ms_doctor": "doctor", "ms_pharmacist": "pharmacist", "ms_admin": "admin"}
 _PRESCRIBE_LOCK = 1  # namespace for the per-patient advisory lock
 
+# Keep the read path available before the matching PostgreSQL view is installed.
+ACTIVE_MEDICATION_SQL = """
+    SELECT p.patient_id, i.med_id, i.dose, i.frequency
+    FROM Prescription p JOIN Prescription_Item i USING (prescription_id)
+    WHERE p.status = 'ACTIVE'
+      AND (i.start_date IS NULL OR i.start_date <= CURRENT_DATE)
+      AND (i.end_date IS NULL OR i.end_date >= CURRENT_DATE)
+"""
+
 
 def connect(username, password):
     """Log in as a PostgreSQL role. A wrong username/password raises psycopg.OperationalError.
@@ -72,9 +81,9 @@ def add_patient(conn, full_name, dob, gender, renal, hepatic, conditions=(), all
             "INSERT INTO Patient(full_name, date_of_birth, gender, renal_function, hepatic_function) "
             "VALUES (%s, %s, %s, %s, %s) RETURNING patient_id",
             (full_name, dob, gender, renal, hepatic)).fetchone()["patient_id"]
-        for condition in dict.fromkeys(conditions):  # drop duplicates, keep order
-            conn.execute("INSERT INTO Patient_Condition(patient_id, condition_name) VALUES (%s, %s)",
-                         (patient_id, condition))
+        for condition in conditions:
+            conn.execute("INSERT INTO Patient_Condition(patient_id, condition_name) VALUES (%s, %s) "
+                         "ON CONFLICT DO NOTHING", (patient_id, condition.strip()))
         for med_id, reaction in allergies:
             conn.execute("INSERT INTO Allergy(patient_id, med_id, reaction) VALUES (%s, %s, %s)",
                          (patient_id, med_id, reaction))
@@ -114,16 +123,20 @@ def create_prescription(conn, patient_id, doctor_id, items):
     return prescription_id, alerts
 
 
-def get_active_alerts(conn, patient_id=None):
-    """Alerts not yet overridden, newest first, optionally for one patient."""
-    if patient_id is None:
-        return conn.execute("SELECT * FROM v_active_alerts ORDER BY created_at DESC").fetchall()
-    return conn.execute(
-        "SELECT v.* FROM v_active_alerts v "
-        "JOIN Alert_Log a ON a.alert_id = v.alert_id "
-        "JOIN Prescription_Item pi ON pi.item_id = a.item_id "
-        "JOIN Prescription p ON p.prescription_id = pi.prescription_id "
-        "WHERE p.patient_id = %s ORDER BY v.created_at DESC", (patient_id,)).fetchall()
+def get_active_alerts(conn, patient_id=None, *, limit=None, priority=False):
+    """Return active alerts with their patient and prescription context."""
+    return conn.execute("""
+        SELECT v.*, p.patient_id, p.prescription_id, a.risk_score
+        FROM v_active_alerts v
+        JOIN Alert_Log a ON a.alert_id = v.alert_id
+        JOIN Prescription_Item pi ON pi.item_id = a.item_id
+        JOIN Prescription p ON p.prescription_id = pi.prescription_id
+        WHERE (%(patient)s::int IS NULL OR p.patient_id = %(patient)s)
+        ORDER BY CASE WHEN %(priority)s THEN
+            CASE v.severity WHEN 'MAJOR' THEN 1 WHEN 'MODERATE' THEN 2 WHEN 'MINOR' THEN 3 ELSE 4 END
+        END, v.created_at DESC NULLS LAST, v.alert_id DESC
+        LIMIT %(limit)s
+    """, {"patient": patient_id, "priority": priority, "limit": limit}).fetchall()
 
 
 def override_alert(conn, alert_id, reason):
@@ -151,6 +164,7 @@ def dashboard_counts(conn):
         "       (SELECT count(*) FROM Prescription) AS prescriptions, "
         "       count(*) FILTER (WHERE NOT overridden)                      AS active_alerts, "
         "       count(*) FILTER (WHERE NOT overridden AND severity = 'MAJOR') AS major_alerts, "
+        "       count(*) FILTER (WHERE NOT overridden AND risk_score >= 0.66) AS high_risk_alerts, "
         "       count(*) FILTER (WHERE overridden)                          AS overridden_alerts "
         "FROM Alert_Log").fetchone()
 
@@ -162,7 +176,30 @@ def alert_breakdown(conn):
         "GROUP BY alert_type, severity ORDER BY alert_type, severity").fetchall()
 
 
-def recent_prescriptions(conn, limit=10, patient_id=None):
+def weekly_activity(conn, weeks):
+    """Prescription and alert totals by calendar week, including empty weeks."""
+    return conn.execute("""
+        WITH bounds AS (
+            SELECT date_trunc('week', CURRENT_DATE) AS end_week,
+                   date_trunc('week', CURRENT_DATE) - (%(weeks)s - 1) * interval '1 week' AS start_week
+        ), prescriptions AS (
+            SELECT date_trunc('week', prescribed_date) AS week, count(*) AS total
+            FROM Prescription, bounds WHERE prescribed_date >= start_week AND prescribed_date <= CURRENT_DATE
+            GROUP BY 1
+        ), alerts AS (
+            SELECT date_trunc('week', created_at) AS week, count(*) AS total
+            FROM Alert_Log, bounds WHERE created_at >= start_week AND created_at < CURRENT_DATE + 1
+            GROUP BY 1
+        )
+        SELECT weeks.week::date, coalesce(prescriptions.total, 0) AS prescriptions,
+               coalesce(alerts.total, 0) AS alerts
+        FROM bounds, generate_series(start_week, end_week, interval '1 week') weeks(week)
+        LEFT JOIN prescriptions USING (week) LEFT JOIN alerts USING (week)
+        ORDER BY weeks.week
+    """, {"weeks": weeks}).fetchall()
+
+
+def recent_prescriptions(conn, limit=10, patient_id=None, *, status=None, search="", prescription_id=None):
     """Newest prescriptions with their medicines and how many alerts each raised."""
     return conn.execute(
         "SELECT p.prescription_id, p.prescribed_date, p.status, pt.full_name AS patient, "
@@ -175,10 +212,31 @@ def recent_prescriptions(conn, limit=10, patient_id=None):
         "JOIN Doctor d ON d.doctor_id = p.doctor_id "
         "JOIN Prescription_Item pi ON pi.prescription_id = p.prescription_id "
         "JOIN Medication m ON m.med_id = pi.med_id "
-        "WHERE %(patient)s::int IS NULL OR p.patient_id = %(patient)s "
+        "WHERE (%(patient)s::int IS NULL OR p.patient_id = %(patient)s) "
+        "AND (%(status)s::text IS NULL OR p.status = %(status)s) "
+        "AND (%(prescription)s::int IS NULL OR p.prescription_id = %(prescription)s) "
         "GROUP BY p.prescription_id, pt.full_name, d.full_name "
+        "HAVING (%(search)s = '' OR strpos(lower(concat_ws(' ', p.prescription_id, pt.full_name, "
+        "d.full_name, string_agg(m.name, ' '))), lower(%(search)s)) > 0) "
         "ORDER BY p.prescription_id DESC LIMIT %(limit)s",
-        {"patient": patient_id, "limit": limit}).fetchall()
+        {"patient": patient_id, "limit": limit, "status": status, "search": search.strip(),
+         "prescription": prescription_id}).fetchall()
+
+
+def prescription_details(conn, prescription_id):
+    """Return line items and their recorded alerts for one prescription."""
+    items = conn.execute("""
+        SELECT m.name AS medication, i.dose, i.frequency, i.start_date, i.end_date
+        FROM Prescription_Item i JOIN Medication m USING (med_id)
+        WHERE i.prescription_id = %s ORDER BY i.item_id
+    """, (prescription_id,)).fetchall()
+    alerts = conn.execute("""
+        SELECT a.alert_id, a.alert_type, a.severity, a.message, a.overridden,
+               a.risk_score, m.name AS medication
+        FROM Alert_Log a JOIN Prescription_Item i USING (item_id) JOIN Medication m USING (med_id)
+        WHERE i.prescription_id = %s ORDER BY a.alert_id
+    """, (prescription_id,)).fetchall()
+    return items, alerts
 
 
 def patient_profile(conn, patient_id):
@@ -198,11 +256,11 @@ def patient_profile(conn, patient_id):
         "SELECT coalesce(m.name, a.substance) AS substance, a.reaction FROM Allergy a "
         "LEFT JOIN Medication m ON m.med_id = a.med_id WHERE a.patient_id = %s ORDER BY 1",
         (patient_id,)).fetchall()
-    patient["active_medicines"] = conn.execute(
-        "SELECT DISTINCT m.name, pi.dose, pi.frequency FROM Prescription_Item pi "
-        "JOIN Prescription p ON p.prescription_id = pi.prescription_id "
-        "JOIN Medication m ON m.med_id = pi.med_id "
-        "WHERE p.patient_id = %s AND p.status = 'ACTIVE' ORDER BY m.name", (patient_id,)).fetchall()
+    patient["active_medicines"] = conn.execute(f"""
+        SELECT DISTINCT m.name, active.dose, active.frequency
+        FROM ({ACTIVE_MEDICATION_SQL}) active JOIN Medication m USING (med_id)
+        WHERE active.patient_id = %s ORDER BY m.name
+    """, (patient_id,)).fetchall()
     return patient
 
 
@@ -210,18 +268,24 @@ def get_overridden_alerts(conn, limit=50):
     """Audit trail: alerts a doctor overrode, with the reason given."""
     return conn.execute(
         "SELECT a.alert_id, pt.full_name AS patient, m.name AS medication, a.alert_type, "
-        "       a.severity, a.message, a.override_reason, a.created_at "
+        "       a.severity, a.message, a.override_reason, a.created_at, "
+        "       (to_jsonb(a)->>'overridden_at')::timestamptz AS overridden_at, "
+        "       to_jsonb(a)->>'overridden_by' AS overridden_by "
         "FROM Alert_Log a "
         "JOIN Prescription_Item pi ON pi.item_id = a.item_id "
         "JOIN Prescription p ON p.prescription_id = pi.prescription_id "
         "JOIN Patient pt ON pt.patient_id = p.patient_id "
         "JOIN Medication m ON m.med_id = pi.med_id "
-        "WHERE a.overridden ORDER BY a.alert_id DESC LIMIT %s", (limit,)).fetchall()
+        "WHERE a.overridden ORDER BY overridden_at DESC NULLS LAST, a.alert_id DESC LIMIT %s",
+        (limit,)).fetchall()
 
 
-def list_signals(conn, limit=20):
-    """Strongest adverse-reaction signals (PRR) per medication from Adverse_Signal."""
+def list_signals(conn, limit=20, *, search="", min_reports=None):
+    """Return matching adverse-reaction signals ordered by PRR."""
     return conn.execute(
         "SELECT m.name AS medication, s.reaction_term, s.report_count, s.prr, s.ror "
         "FROM Adverse_Signal s JOIN Medication m ON m.med_id = s.med_id "
-        "ORDER BY s.prr DESC NULLS LAST LIMIT %s", (limit,)).fetchall()
+        "WHERE (%(search)s = '' OR strpos(lower(concat_ws(' ', m.name, m.generic_name, s.reaction_term)), "
+        "lower(%(search)s)) > 0) AND (%(minimum)s::int IS NULL OR s.report_count >= %(minimum)s) "
+        "ORDER BY s.prr DESC NULLS LAST, s.signal_id LIMIT %(limit)s",
+        {"limit": limit, "search": search.strip(), "minimum": min_reports}).fetchall()

@@ -29,6 +29,8 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ms_doctor;
 -- alerts are written only by the SECURITY DEFINER trigger
 GRANT UPDATE (overridden, override_reason) ON Alert_Log TO ms_doctor;
 
--- ---------- admin: full control (medication master, data loading) ----------
-GRANT ALL ON ALL TABLES    IN SCHEMA public TO ms_admin;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO ms_admin;
+-- ---------- admin: manage data and persist model scores ----------
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ms_admin;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ms_admin;
+REVOKE INSERT, UPDATE, TRUNCATE, REFERENCES, TRIGGER ON Alert_Log FROM ms_admin;
+GRANT UPDATE (risk_score) ON Alert_Log TO ms_admin;

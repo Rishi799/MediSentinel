@@ -1,20 +1,22 @@
-# MediSentinel look and feel (Streamlit reads this when started from the repo root)
 [theme]
 base = "light"
-primaryColor = "#0F766E"
-backgroundColor = "#F6F8FA"
-secondaryBackgroundColor = "#EEF2F6"
-textColor = "#0F172A"
+primaryColor = "#00786C"
+backgroundColor = "#F1F5F7"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#122B3D"
 font = "sans-serif"
-baseRadius = "0.6rem"
-borderColor = "#E2E8F0"
+baseRadius = "0.55rem"
+borderColor = "#D8E3E9"
 showWidgetBorder = true
+dataframeHeaderBackgroundColor = "#EBF2F5"
+dataframeBorderColor = "#D8E3E9"
 
 [theme.sidebar]
-backgroundColor = "#0B1F33"
-secondaryBackgroundColor = "#13304D"
-textColor = "#E2E8F0"
-borderColor = "#1E3A5F"
+primaryColor = "#57D6BE"
+backgroundColor = "#0C2232"
+secondaryBackgroundColor = "#173545"
+textColor = "#EFF7F8"
+borderColor = "#294657"
 
 [client]
 toolbarMode = "minimal"

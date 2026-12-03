@@ -4,10 +4,9 @@
 --  Run:  psql -U <user> -d medisentinel -f sql/schema.sql
 -- =====================================================================
 
--- ---------- clean start (safe to re-run) ----------
-DROP TABLE IF EXISTS Alert_Log, Adverse_Signal, Allergy, Patient_Condition,
-    Contraindication, Interaction, Prescription_Item, Prescription,
-    Medication, Doctor, Patient CASCADE;
+-- Fresh installations only. Apply migrations to existing databases.
+\set ON_ERROR_STOP on
+BEGIN;
 
 -- ============================ TABLES ============================
 
@@ -117,61 +116,8 @@ CREATE INDEX idx_interaction   ON Interaction(med_id_1, med_id_2);
 CREATE INDEX idx_signal_med    ON Adverse_Signal(med_id);
 
 -- ==================== TRIGGER: real-time safety check ====================
-CREATE OR REPLACE FUNCTION fn_check_medication_safety()
-RETURNS TRIGGER AS $$
-DECLARE
-    v_patient INT;
-    rec       RECORD;
-BEGIN
-    SELECT p.patient_id INTO v_patient
-    FROM Prescription p
-    WHERE p.prescription_id = NEW.prescription_id;
+\ir migrations/001_database_integrity.sql
 
-    -- 1) INTERACTION: against the patient's other ACTIVE medications
-    FOR rec IN
-        SELECT i.severity, m.name AS other_med
-        FROM Prescription_Item pi
-        JOIN Prescription p ON p.prescription_id = pi.prescription_id
-        JOIN Medication   m ON m.med_id = pi.med_id
-        JOIN Interaction  i ON (i.med_id_1 = LEAST(NEW.med_id, pi.med_id)
-                            AND i.med_id_2 = GREATEST(NEW.med_id, pi.med_id))
-        WHERE p.patient_id = v_patient
-          AND p.status = 'ACTIVE'
-          AND pi.med_id <> NEW.med_id
-    LOOP
-        INSERT INTO Alert_Log(item_id, alert_type, severity, message)
-        VALUES (NEW.item_id, 'INTERACTION', rec.severity,
-                'Interaction with current medication: ' || rec.other_med);
-    END LOOP;
-
-    -- 2) CONTRAINDICATION: against the patient's conditions
-    FOR rec IN
-        SELECT c.severity, c.condition_name
-        FROM Contraindication c
-        JOIN Patient_Condition pc ON pc.condition_name = c.condition_name
-        WHERE c.med_id = NEW.med_id AND pc.patient_id = v_patient
-    LOOP
-        INSERT INTO Alert_Log(item_id, alert_type, severity, message)
-        VALUES (NEW.item_id, 'CONTRA', rec.severity,
-                'Contraindicated for condition: ' || rec.condition_name);
-    END LOOP;
-
-    -- 3) ALLERGY
-    FOR rec IN
-        SELECT a.reaction FROM Allergy a
-        WHERE a.patient_id = v_patient AND a.med_id = NEW.med_id
-    LOOP
-        INSERT INTO Alert_Log(item_id, alert_type, severity, message)
-        VALUES (NEW.item_id, 'ALLERGY', 'MAJOR',
-                'Patient allergy: ' || rec.reaction);
-    END LOOP;
-
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql
-SECURITY DEFINER SET search_path = public;   -- only the trigger may write alerts (see roles.sql)
-
-DROP TRIGGER IF EXISTS trg_medication_safety ON Prescription_Item;
 CREATE TRIGGER trg_medication_safety
 AFTER INSERT ON Prescription_Item
 FOR EACH ROW EXECUTE FUNCTION fn_check_medication_safety();
@@ -204,21 +150,4 @@ JOIN Patient pt           ON pt.patient_id = p.patient_id
 JOIN Medication m         ON m.med_id = pi.med_id
 WHERE a.overridden = FALSE;
 
--- Window-function query: rank each medication's strongest safety signals
---   SELECT med_id, reaction_term, prr,
---          RANK() OVER (PARTITION BY med_id ORDER BY prr DESC) AS rk
---   FROM Adverse_Signal WHERE report_count >= 3;
-
--- ==================== TRANSACTION example ====================
--- A prescription with several medications is atomic: all items commit,
--- or the whole prescription rolls back.
---
---   BEGIN;
---     INSERT INTO Prescription(patient_id, doctor_id)
---       VALUES (1, 1) RETURNING prescription_id;          -- e.g. 1
---     INSERT INTO Prescription_Item(prescription_id, med_id, dose)
---       VALUES (1, 1, '5 mg');     -- trigger runs safety checks
---     INSERT INTO Prescription_Item(prescription_id, med_id, dose)
---       VALUES (1, 2, '75 mg');    -- trigger runs safety checks
---     -- if compute_combo_risk(...) = 'HIGH' the app may ROLLBACK;
---   COMMIT;
+COMMIT;

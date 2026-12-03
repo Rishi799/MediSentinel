@@ -5,6 +5,8 @@
 --  Afterwards run sql/roles.sql to create the login roles (see README).
 -- =====================================================================
 
+\set ON_ERROR_STOP on
+
 \echo >>> Creating database medisentinel ...
 CREATE DATABASE medisentinel;
 

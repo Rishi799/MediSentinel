@@ -6,15 +6,14 @@
 -- =====================================================================
 
 -- ---------- 1. CRUD ----------
--- CREATE
+BEGIN;
 INSERT INTO Patient(full_name, date_of_birth, gender, renal_function)
-VALUES ('Test Patient', '2000-05-05', 'F', 'normal');
--- READ
-SELECT * FROM Patient WHERE full_name = 'Test Patient';
--- UPDATE
-UPDATE Patient SET renal_function = 'impaired' WHERE full_name = 'Test Patient';
--- DELETE
-DELETE FROM Patient WHERE full_name = 'Test Patient';
+VALUES ('Test Patient', '2000-05-05', 'F', 'normal')
+RETURNING patient_id AS demo_patient_id \gset
+SELECT * FROM Patient WHERE patient_id = :demo_patient_id;
+UPDATE Patient SET renal_function = 'impaired' WHERE patient_id = :demo_patient_id;
+DELETE FROM Patient WHERE patient_id = :demo_patient_id;
+ROLLBACK;
 
 -- ---------- 2. JOIN: every prescribed medication with patient + doctor ----------
 SELECT pt.full_name AS patient, d.full_name AS doctor,
@@ -31,15 +30,10 @@ SELECT pt.patient_id, pt.full_name
 FROM Patient pt
 WHERE EXISTS (
     SELECT 1
-    FROM Prescription_Item i1
-    JOIN Prescription p1 ON p1.prescription_id = i1.prescription_id
-         AND p1.patient_id = pt.patient_id AND p1.status = 'ACTIVE'
-    JOIN Prescription_Item i2 ON TRUE
-    JOIN Prescription p2 ON p2.prescription_id = i2.prescription_id
-         AND p2.patient_id = pt.patient_id AND p2.status = 'ACTIVE'
-    JOIN Interaction ix ON ix.med_id_1 = LEAST(i1.med_id, i2.med_id)
-                       AND ix.med_id_2 = GREATEST(i1.med_id, i2.med_id)
-    WHERE i1.med_id < i2.med_id
+    FROM v_patient_active_medication i1
+    JOIN v_patient_active_medication i2 ON i2.patient_id = i1.patient_id
+    JOIN Interaction ix ON ix.med_id_1 = i1.med_id AND ix.med_id_2 = i2.med_id
+    WHERE i1.patient_id = pt.patient_id
       AND ix.severity = 'MAJOR'
 );
 

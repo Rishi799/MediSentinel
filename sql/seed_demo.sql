@@ -4,6 +4,9 @@
 --  Populates a realistic slice and demonstrates the safety trigger firing.
 -- =====================================================================
 
+\set ON_ERROR_STOP on
+BEGIN;
+
 -- ---------- doctors ----------
 INSERT INTO Doctor(full_name, specialty) VALUES
   ('Dr. A Rao',   'Cardiology'),      -- 1
@@ -85,6 +88,8 @@ INSERT INTO Prescription_Item(prescription_id, med_id, dose) VALUES (3, 9, '500 
 --     this makes Aspirin a medication shared across two patients for the reports)
 INSERT INTO Prescription(patient_id, doctor_id) VALUES (3, 2);              -- prescription 4
 INSERT INTO Prescription_Item(prescription_id, med_id, dose) VALUES (4, 2, '75 mg');  -- Aspirin (safe here)
+
+COMMIT;
 
 -- ---------- inspect what the trigger produced ----------
 SELECT * FROM v_active_alerts ORDER BY alert_id;

@@ -5,6 +5,7 @@ from math import isfinite
 
 import joblib
 
+from medisentinel.db import ACTIVE_MEDICATION_SQL
 from ml.features import FEATURE_NAMES, ROOT, medication_features, safety_data
 
 MODEL_PATH = ROOT / "model_risk_v1.joblib"
@@ -31,7 +32,7 @@ def alert_inputs(conn, alert_ids=None, *, only_unscored=False):
     """Get stored scores and the current patient regimen under the caller's role."""
     if alert_ids is not None and not alert_ids:
         return []
-    rows = conn.execute("""
+    rows = conn.execute(f"""
         WITH selected AS (
             SELECT a.alert_id, a.alert_type, a.severity, a.risk_score, p.patient_id
             FROM Alert_Log a
@@ -40,10 +41,10 @@ def alert_inputs(conn, alert_ids=None, *, only_unscored=False):
             WHERE (%s::int[] IS NULL OR a.alert_id = ANY(%s))
               AND (NOT %s OR a.risk_score IS NULL)
         ), active AS (
-            SELECT p.patient_id, array_agg(i.med_id) AS meds
-            FROM Prescription p JOIN Prescription_Item i USING (prescription_id)
-            WHERE p.status = 'ACTIVE' AND p.patient_id IN (SELECT patient_id FROM selected)
-            GROUP BY p.patient_id
+            SELECT regimen.patient_id, array_agg(regimen.med_id) AS meds
+            FROM ({ACTIVE_MEDICATION_SQL}) regimen
+            WHERE regimen.patient_id IN (SELECT patient_id FROM selected)
+            GROUP BY regimen.patient_id
         )
         SELECT a.*, pt.date_of_birth, pt.gender, active.meds
         FROM selected a JOIN Patient pt USING (patient_id)
