@@ -175,7 +175,7 @@ def create_form():
             )
             count = st.number_input("Medication lines", min_value=1, max_value=6, value=1, step=1)
             draft = st.session_state.get("rx_draft", 0)
-            with st.form(f"prescription_form_{draft}", border=False):
+            with st.container():
                 items = []
                 for index in range(count):
                     med_col, dose_col, freq_col = st.columns([2, 1, 1.25])
@@ -191,7 +191,7 @@ def create_form():
                         placeholder="Select frequency",
                     )
                     items.append({"med_id": med_id, "dose": dose.strip(), "frequency": frequency})
-                submitted = st.form_submit_button("Check and save", type="primary", icon=":material/verified_user:")
+                submitted = st.button("Check and save", type="primary", icon=":material/verified_user:")
             if submitted:
                 errors = validation.validate_items(items)
                 if patient_id is None or doctor_id is None:
@@ -212,6 +212,20 @@ def create_form():
                         st.rerun()
 
     with context_col:
+        with st.container(border=True, key="panel_rx_preview"):
+            st.subheader("Safety preview")
+            chosen = [item["med_id"] for item in items if item["med_id"] is not None]
+            if patient_id is None or not chosen:
+                st.caption("Select a patient and at least one medicine to preview safety alerts.")
+            else:
+                preview = db.preview_conflicts(conn, patient_id, chosen)
+                if preview:
+                    rank = {severity: index for index, severity in enumerate(ui.SEVERITY_STYLE)}
+                    for alert in sorted(preview, key=lambda row: rank.get(row["severity"], len(rank))):
+                        ui.alert_card(alert)
+                else:
+                    st.success("No matching rules in this preview.")
+                st.caption("The database checks again when you save.")
         show_safety_context(patient_id)
 
 

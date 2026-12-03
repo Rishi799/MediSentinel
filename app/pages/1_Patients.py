@@ -64,6 +64,9 @@ def show_profile(patient_id):
 
     alerts = db.get_active_alerts(conn, patient_id, limit=3, priority=True)
     st.markdown("**Active safety alerts**")
+    if alerts:
+        ui.chips(["Major alert needs review" if alerts[0]["severity"] == "MAJOR" else "Active alerts need review"],
+                 warn=alerts[0]["severity"] == "MAJOR")
     for alert in alerts:
         ui.alert_card(alert, meta=f"Alert #{alert['alert_id']} · Rx #{alert['prescription_id']}")
     if alerts:

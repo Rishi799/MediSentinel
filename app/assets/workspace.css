@@ -57,12 +57,7 @@
 .ms-login-hero { min-height: 394px; display: flex; flex-direction: column; justify-content: space-between; }
 .ms-login-hero h1 { font-size: clamp(2.2rem, 5.3vw, 3.55rem); }
 .ms-login-mark { width: 52px; height: 52px; margin: 0 0 .7rem -.25rem; }
-.ms-login-capabilities {
-    display: grid; gap: .65rem; margin: 1.55rem 0 0; padding: 1rem 0 0; border-top: 1px solid #45848375;
-    font-size: .88rem; color: #e4f2f2;
-}
-.ms-login-capabilities div { display: flex; align-items: center; gap: .65rem; }
-.ms-login-capabilities span { color: #6ee7c7; font-size: .8rem; font-weight: 800; }
+.ms-login-schema { display: block; width: min(100%, 440px); margin: .5rem auto -.65rem; }
 .ms-colophon { color: var(--ms-muted); font-size: .8rem; padding-top: .4rem; }
 .ms-account {
     border: 1px solid #2b4556; padding: .8rem .75rem; border-radius: 10px;
@@ -115,4 +110,5 @@ div.stVerticalBlock[class*="st-key-card_"] { background: var(--ms-surface); }
     .ms-hero-date { padding: .35rem .58rem; }
     [data-testid="stMain"]:has(.ms-login-hero) .block-container { padding-top: 4rem; }
     .ms-login-hero { min-height: auto; }
+    .ms-login-schema { display: none; }
 }

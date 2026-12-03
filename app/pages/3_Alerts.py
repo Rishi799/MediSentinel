@@ -7,6 +7,7 @@ from psycopg import errors as pg_errors
 from app import session, ui
 from app.explain import explain_alert
 from medisentinel import db
+from ml.score import alert_inputs
 
 conn = session.require_login()
 context = session.page_context("3_Alerts")
@@ -103,6 +104,16 @@ if active_tab.open:
                         ui.risk_meter(detail["score"])
                         if detail["score"] is not None:
                             st.caption("The model estimates report seriousness. Rule severity is shown on the alert.")
+                        with st.expander("Current model inputs", on_change="rerun", key="alert_model_inputs") as model:
+                            if model.open:
+                                inputs = alert_inputs(conn, [alert_id])
+                                if inputs:
+                                    age, sex, medicines, severity, pairs, signal = inputs[0]["features"]
+                                    st.write({"Age": f"{age:.0f} years", "Recorded sex": ("Male", "Female", "Other")[sex],
+                                              "Active medication entries": medicines,
+                                              "Strongest interaction": ("None", "Minor", "Moderate", "Major")[severity],
+                                              "Interacting pairs": pairs, "Known safety signal": bool(signal)})
+                                    st.caption("These inputs reflect the current record and can differ from the saved score’s inputs.")
                         st.markdown("**Evidence**")
                         st.text(detail["status"])
                         if detail.get("sentence"):

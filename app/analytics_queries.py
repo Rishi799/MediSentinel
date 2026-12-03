@@ -15,7 +15,8 @@ def rule_totals(conn):
 def alert_totals(conn, since=None):
     return conn.execute("""
         SELECT count(*) AS total, count(risk_score) AS scored,
-               count(*) FILTER (WHERE overridden) AS overridden
+               count(*) FILTER (WHERE overridden) AS overridden,
+               avg(risk_score)::float AS mean_score
         FROM Alert_Log WHERE (%s::date IS NULL OR created_at >= %s)
     """, (since, since)).fetchone()
 
@@ -73,3 +74,29 @@ def alerts_by_department(conn, since=None):
         WHERE (%s::date IS NULL OR a.created_at >= %s)
         GROUP BY 1, 2 ORDER BY 1, 2
     """, (since, since)).fetchall()
+
+
+def top_signals(conn, limit=8):
+    """Strongest signals with at least 3 reports, strongest first."""
+    return conn.execute("""
+        SELECT m.name AS medicine, s.reaction_term AS reaction, s.report_count AS reports,
+               s.prr::float AS prr, s.ror::float AS ror
+        FROM Adverse_Signal s JOIN Medication m USING (med_id)
+        WHERE s.report_count >= 3 AND s.prr IS NOT NULL
+        ORDER BY s.prr DESC, s.report_count DESC LIMIT %s
+    """, (limit,)).fetchall()
+
+
+def rules_per_medicine(conn, limit=8):
+    """Medicines with the most FDA-derived interaction and contraindication rules (catalogue generics only)."""
+    return conn.execute("""
+        WITH r AS (
+            SELECT med_id_1 AS med_id FROM Interaction WHERE source_label_id IS NOT NULL
+            UNION ALL SELECT med_id_2 FROM Interaction WHERE source_label_id IS NOT NULL
+            UNION ALL SELECT med_id FROM Contraindication WHERE source_label_id IS NOT NULL
+        )
+        SELECT m.name AS medicine, count(*) AS rules
+        FROM r JOIN Medication m USING (med_id)
+        WHERE m.rxcui IS NOT NULL OR m.med_id <= 10
+        GROUP BY m.name ORDER BY rules DESC, m.name LIMIT %s
+    """, (limit,)).fetchall()

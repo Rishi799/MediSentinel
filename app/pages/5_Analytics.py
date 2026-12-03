@@ -100,9 +100,10 @@ if alerts_tab.open:
         since = date.today() - timedelta(days=days - 1) if days else None
         totals = queries.alert_totals(conn, since)
         override_rate = totals["overridden"] / totals["total"] if totals["total"] else 0
+        mean = f"Mean {totals['mean_score']:.1%}" if totals["mean_score"] is not None else "No saved scores"
         ui.kpi_grid([
             ("Alerts raised", totals["total"], "In the selected date range", "accent"),
-            ("Scored alerts", totals["scored"], "With a saved model score"),
+            ("Scored alerts", totals["scored"], mean),
             ("Override rate", f"{override_rate:.1%}", f"{totals['overridden']:,} alerts overridden"),
         ])
         left, right = st.columns(2, gap="medium")
@@ -128,11 +129,27 @@ if rules_tab.open:
                     "A rule is FDA-linked when it has a stored source label ID.",
                     queries.learned_by_severity(conn) if any(row["learned"] for row in rules) else [],
                     learned_chart, "No rules with a source label ID are currently loaded.")
+        top = queries.rules_per_medicine(conn)
+        if top:
+            with st.container(border=True, key="panel_top_rule_medicines"):
+                st.subheader("Medicines with the most FDA-linked rules")
+                st.dataframe(pd.DataFrame(top), hide_index=True, width="stretch",
+                             column_config={"medicine": "Medicine", "rules": "FDA-linked rules"},
+                             alt="Medicines ranked by linked rule count")
 
 if signals_tab.open:
     with signals_tab:
         chart_panel("signal_map", "Adverse-reaction signal map",
                     "Each point is a medicine–reaction pair. PRR values above 2 are highlighted.",
                     queries.signal_map(conn), signal_chart, "No signals have both a PRR and a report count.")
+        top = queries.top_signals(conn)
+        if top:
+            with st.container(border=True, key="panel_top_prr"):
+                st.subheader("Highest PRR signals")
+                st.dataframe(pd.DataFrame(top), hide_index=True, width="stretch",
+                             column_config={"medicine": "Medicine", "reaction": "Reaction", "reports": "Reports",
+                                            "prr": st.column_config.NumberColumn("PRR", format="%.2f"),
+                                            "ror": st.column_config.NumberColumn("ROR", format="%.2f")},
+                             alt="Signals with at least three reports, ranked by PRR")
         st.caption("PRR measures disproportionality in reporting. It does not establish event incidence or causality.")
         st.page_link("pages/4_Drug_Safety.py", label="Explore drug safety data", icon=":material/arrow_forward:")

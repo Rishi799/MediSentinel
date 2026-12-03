@@ -35,18 +35,22 @@ with activity:
         trend_tab, breakdown_tab = st.tabs(["Activity trend", "Alert breakdown"])
         with trend_tab:
             st.subheader("Prescribing activity")
-            weeks = st.segmented_control("Time window", [4, 8, 12], default=12,
-                                         format_func=lambda count: f"{count} weeks", label_visibility="collapsed")
-            frame = pd.DataFrame(db.weekly_activity(conn, weeks or 12))
+            window = st.segmented_control("Time window", ["30 days", "4 weeks", "8 weeks", "12 weeks"],
+                                          default="12 weeks", label_visibility="collapsed")
+            daily = window == "30 days"
+            rows = db.daily_activity(conn, days=30) if daily else db.weekly_activity(
+                conn, {"4 weeks": 4, "8 weeks": 8}.get(window, 12)
+            )
+            frame = pd.DataFrame(rows).rename(columns={"day": "period", "week": "period"})
             if frame[["prescriptions", "alerts"]].to_numpy().any():
-                frame["week"] = pd.to_datetime(frame["week"])
-                data = frame.melt("week", var_name="Activity", value_name="Count")
+                frame["period"] = pd.to_datetime(frame["period"])
+                data = frame.melt("period", var_name="Activity", value_name="Count")
                 data["Activity"] = data["Activity"].str.capitalize()
                 chart = (
                     alt.Chart(data)
                     .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
                     .encode(
-                        x=alt.X("week:O", timeUnit="yearmonthdate", title=None,
+                        x=alt.X("period:O", timeUnit="yearmonthdate", title=None,
                                 axis=alt.Axis(format="%d %b", labelAngle=0, labelOverlap="greedy")),
                         xOffset="Activity:N",
                         y=alt.Y("Count:Q", title=None, axis=alt.Axis(tickMinStep=1, gridColor="#e6eef2")),
@@ -54,15 +58,15 @@ with activity:
                                         scale=alt.Scale(domain=["Prescriptions", "Alerts"],
                                                         range=[ui.CHART_TEAL, "#b9576a"]),
                                         legend=alt.Legend(orient="top")),
-                        tooltip=[alt.Tooltip("week:T", title="Week of", format="%d %b %Y"), "Activity:N", "Count:Q"],
+                        tooltip=[alt.Tooltip("period:T", title="Date", format="%d %b %Y"), "Activity:N", "Count:Q"],
                     )
                     .properties(height=231, background="#ffffff")
                     .configure_view(stroke=None)
                 )
-                st.altair_chart(chart, width="stretch", theme=None, alt="Weekly prescription and alert counts")
+                st.altair_chart(chart, width="stretch", theme=None, alt="Prescription and alert counts over time")
             else:
                 st.info("No prescriptions or alerts in this time window.")
-            st.caption("Weekly totals based on the prescription date and the date each alert was raised.")
+            st.caption("Totals use the prescription date and the date each alert was raised.")
         with breakdown_tab:
             st.subheader("Active alerts by type and severity")
             totals = db.alert_breakdown(conn)
@@ -90,6 +94,10 @@ with activity:
                     .configure_view(stroke=None)
                 )
                 st.altair_chart(chart, width="stretch", theme=None, alt="Active alerts by type and severity")
+                st.markdown("**Medicines with the most active alerts**")
+                st.dataframe(pd.DataFrame(db.top_alert_medicines(conn)), hide_index=True, width="stretch",
+                             column_config={"medication": "Medicine", "alerts": "Active alerts", "major": "Major"},
+                             alt="Medicines ranked by active alert count")
             else:
                 st.info("No active alerts to display.")
 

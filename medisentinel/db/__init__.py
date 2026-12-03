@@ -289,3 +289,62 @@ def list_signals(conn, limit=20, *, search="", min_reports=None):
         "lower(%(search)s)) > 0) AND (%(minimum)s::int IS NULL OR s.report_count >= %(minimum)s) "
         "ORDER BY s.prr DESC NULLS LAST, s.signal_id LIMIT %(limit)s",
         {"limit": limit, "search": search.strip(), "minimum": min_reports}).fetchall()
+
+
+def preview_conflicts(conn, patient_id, med_ids):
+    """Preview safety rules for medication lines starting today without saving an order."""
+    new_meds = list(dict.fromkeys(med_id for med_id in med_ids if med_id is not None))
+    if not new_meds or patient_id is None:
+        return []
+    return conn.execute("""
+        WITH candidates AS (
+            SELECT unnest(%(meds)s::int[]) AS med_id
+        ), regimen AS (
+            SELECT med_id FROM candidates
+            UNION
+            SELECT i.med_id FROM Prescription_Item i JOIN Prescription p USING (prescription_id)
+            WHERE p.patient_id = %(patient)s AND p.status = 'ACTIVE'
+              AND (i.end_date IS NULL OR i.end_date >= CURRENT_DATE)
+        )
+        SELECT 'INTERACTION' AS alert_type, i.severity, m1.name || ' + ' || m2.name AS medication,
+               coalesce(i.mechanism, 'Known drug interaction') AS message
+        FROM Interaction i
+        JOIN Medication m1 ON m1.med_id = i.med_id_1
+        JOIN Medication m2 ON m2.med_id = i.med_id_2
+        WHERE (i.med_id_1 IN (SELECT med_id FROM candidates) AND i.med_id_2 IN (SELECT med_id FROM regimen))
+           OR (i.med_id_2 IN (SELECT med_id FROM candidates) AND i.med_id_1 IN (SELECT med_id FROM regimen))
+        UNION ALL
+        SELECT 'CONTRA', c.severity, m.name, 'Contraindicated for condition: ' || c.condition_name
+        FROM Contraindication c JOIN Medication m USING (med_id)
+        WHERE c.med_id IN (SELECT med_id FROM candidates)
+          AND EXISTS (SELECT FROM Patient_Condition pc WHERE pc.patient_id = %(patient)s
+                      AND lower(btrim(pc.condition_name)) = lower(btrim(c.condition_name)))
+        UNION ALL
+        SELECT 'ALLERGY', 'MAJOR', m.name, 'Patient allergy: ' || coalesce(nullif(btrim(a.reaction), ''),
+                                                                         'reaction not recorded')
+        FROM Allergy a JOIN Medication m USING (med_id)
+        WHERE a.patient_id = %(patient)s AND a.med_id IN (SELECT med_id FROM candidates)
+        ORDER BY severity, alert_type, medication
+    """, {"meds": new_meds, "patient": patient_id}).fetchall()
+
+
+def daily_activity(conn, days=14):
+    """Prescriptions written and alerts raised per day for the last `days` days (zero-filled)."""
+    return conn.execute(
+        "WITH d AS (SELECT generate_series(CURRENT_DATE - (%(days)s - 1) * INTERVAL '1 day', CURRENT_DATE, "
+        "                                  INTERVAL '1 day')::date AS day) "
+        "SELECT d.day, "
+        "       (SELECT count(*) FROM Prescription p WHERE p.prescribed_date = d.day) AS prescriptions, "
+        "       (SELECT count(*) FROM Alert_Log a WHERE a.created_at >= d.day AND a.created_at < d.day + 1) AS alerts "
+        "FROM d ORDER BY d.day", {"days": days}).fetchall()
+
+
+def top_alert_medicines(conn, limit=6):
+    """Medicines with the most active alerts, with how many of those are major."""
+    return conn.execute(
+        "SELECT m.name AS medication, count(*) AS alerts, "
+        "       count(*) FILTER (WHERE a.severity = 'MAJOR') AS major "
+        "FROM Alert_Log a JOIN Prescription_Item pi ON pi.item_id = a.item_id "
+        "JOIN Medication m ON m.med_id = pi.med_id "
+        "WHERE NOT a.overridden GROUP BY m.name ORDER BY alerts DESC, major DESC, m.name LIMIT %s",
+        (limit,)).fetchall()

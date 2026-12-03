@@ -29,17 +29,17 @@ def login_page():
 
     with brand:
         logo = b64encode((ui.ASSETS / "icon.svg").read_bytes()).decode("ascii")
+        schema = b64encode((ui.ASSETS / "safety-schema.svg").read_bytes()).decode("ascii")
         st.html(
             '<section class="ms-login-hero"><div>'
             f'<img class="ms-login-mark" src="data:image/svg+xml;base64,{logo}" alt="">'
             '<div class="ms-section">Medication safety workspace</div>'
             '<h1>MediSentinel</h1>'
             '<p>Review prescriptions, monitor patient-specific alerts, and explore drug safety evidence.</p>'
-            '</div><div class="ms-login-capabilities">'
-            '<div><span aria-hidden="true">✓</span> Interaction, contraindication and allergy checks</div>'
-            '<div><span aria-hidden="true">✓</span> Prescription history and alert overrides</div>'
-            '<div><span aria-hidden="true">✓</span> openFDA label and adverse-event data</div>'
-            '</div></section>'
+            '</div>'
+            f'<img class="ms-login-schema" src="data:image/svg+xml;base64,{schema}" '
+            'alt="Patient, prescription and medication data feed the database safety trigger, which writes alerts.">'
+            '</section>'
         )
         st.html('<p class="ms-colophon">RV College of Engineering · DBMS Laboratory</p>')
 

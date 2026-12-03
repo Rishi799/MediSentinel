@@ -4,9 +4,11 @@ from html import escape
 
 import psycopg
 import streamlit as st
+from pymongo import MongoClient
+from pymongo.errors import PyMongoError
 
 from app import ui
-from medisentinel import db
+from medisentinel import config, db
 
 # Keys used in st.session_state
 SESSION_CONN = "db_conn"
@@ -164,3 +166,15 @@ def render_sidebar_status() -> None:
         )
         if st.button("Log out", key="sidebar_logout_button", icon=":material/logout:", width="stretch"):
             logout()
+        mongo = "Connected" if _mongo_reachable() else "Unavailable"
+        st.caption(f"PostgreSQL connected · MongoDB {mongo.lower()}")
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _mongo_reachable() -> bool:
+    try:
+        with MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=800) as client:
+            client.admin.command("ping")
+    except PyMongoError:
+        return False
+    return True
