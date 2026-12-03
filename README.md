@@ -29,6 +29,7 @@ MediSentinel/
 ├── reports/                 report chapters, paper sections, figures, screenshots
 ├── sql/
 │   ├── schema.sql           tables, keys, constraints, indexes, trigger, function, view
+│   ├── migrations/          transactional PostgreSQL upgrades
 │   ├── roles.sql            login roles ms_doctor / ms_pharmacist / ms_admin and their rights
 │   ├── seed_demo.sql        sample data (fires the safety trigger)
 │   ├── queries.sql          joins, subquery, aggregation, window function
@@ -106,10 +107,25 @@ Sign in with `ms_doctor`, `ms_pharmacist` or `ms_admin` and the matching passwor
 |---|---|
 | Dashboard | headline numbers, active alerts by type and severity, latest alerts and prescriptions |
 | Patients | searchable records, a profile with conditions, allergies, active medicines and alerts; registration form |
-| Prescriptions | new prescription beside the patient's safety context, the trigger's verdict as alert cards; history |
+| Prescriptions | live safety preview, a final trigger check on save, and searchable prescription history |
 | Safety alerts | filters by patient, severity and type; doctor override with a reason; override audit trail |
 | Drug safety data | openFDA labels and adverse-event reports from MongoDB, label lookup, PRR/ROR signals |
 | Analytics | rules learned from FDA labels, risk-score distribution, signal map, alerts by department, override audit |
+
+## Upgrade an existing PostgreSQL database
+
+Run the migration once from the project root as the PostgreSQL schema owner. The command prompts for the owner password and applies the changes in one transaction.
+
+```powershell
+psql -X -h localhost -U postgres -W -d medisentinel --single-transaction -v ON_ERROR_STOP=1 -f sql/migrations/001_database_integrity.sql
+```
+
+Fresh installations already include the migration through `sql/schema.sql`. If a legacy row violates a new constraint or a database lock times out, PostgreSQL rolls the upgrade back. Inspect the reported rows before retrying.
+
+- A committed prescription must have at least one medication line. Stopped orders and nonoverlapping treatment dates are excluded from interaction checks. Treatment end dates are inclusive.
+- Interaction and contraindication alerts created after the upgrade retain the matching rule details and source label ID when available.
+- Overrides record the PostgreSQL login and time of the change. The reason cannot be edited after the override. Legacy alerts retain their original data, including missing audit fields.
+- For the seeded database, run `python -m pytest` to exercise the integrity, trigger and role checks.
 
 ## Login roles
 
@@ -117,10 +133,9 @@ Sign in with `ms_doctor`, `ms_pharmacist` or `ms_admin` and the matching passwor
 |---|---|
 | `ms_doctor` | add patients, write prescriptions, view and override alerts |
 | `ms_pharmacist` | view only |
-| `ms_admin` | everything, including the medication master and data loading |
+| `ms_admin` | manage clinical and reference data, load safety data, and update stored model scores |
 
-Alerts are written **only by the safety trigger** (`SECURITY DEFINER`); no login can create,
-edit or delete an alert directly. A doctor can only mark one as overridden, with a reason.
+The safety trigger creates alerts. Doctors can record an override with a reason, pharmacists can read alerts, and administrators can update model scores or delete records for data maintenance.
 
 ## Data model
 

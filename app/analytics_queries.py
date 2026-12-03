@@ -1,5 +1,4 @@
 """Read-only surveillance queries, executed with the signed-in PostgreSQL role."""
-from medisentinel import db
 
 
 def rule_totals(conn):
@@ -13,13 +12,13 @@ def rule_totals(conn):
     """).fetchall()
 
 
-def alert_totals(conn):
+def alert_totals(conn, since=None):
     return conn.execute("""
         SELECT count(*) AS total, count(risk_score) AS scored,
                count(*) FILTER (WHERE overridden) AS overridden,
-               (SELECT count(*) FROM Adverse_Signal) AS signals
-        FROM Alert_Log
-    """).fetchone()
+               avg(risk_score)::float AS mean_score
+        FROM Alert_Log WHERE (%s::date IS NULL OR created_at >= %s)
+    """, (since, since)).fetchone()
 
 
 def learned_by_severity(conn):
@@ -43,16 +42,16 @@ def learned_by_severity(conn):
     """).fetchall()
 
 
-def risk_distribution(conn):
+def risk_distribution(conn, since=None):
     return conn.execute("""
         WITH binned AS (
             SELECT least(floor(risk_score * 10)::int, 9) AS bin,
                    coalesce(severity, 'Unknown') AS severity
-            FROM Alert_Log WHERE risk_score IS NOT NULL
+            FROM Alert_Log WHERE risk_score IS NOT NULL AND (%s::date IS NULL OR created_at >= %s)
         )
         SELECT bin / 10.0 AS lower, (bin + 1) / 10.0 AS upper, severity, count(*) AS alerts
         FROM binned GROUP BY bin, severity ORDER BY bin, severity
-    """).fetchall()
+    """, (since, since)).fetchall()
 
 
 def signal_map(conn):
@@ -66,27 +65,15 @@ def signal_map(conn):
     """, (2,)).fetchall()
 
 
-def alerts_by_department(conn):
+def alerts_by_department(conn, since=None):
     return conn.execute("""
         SELECT coalesce(nullif(trim(d.specialty), ''), 'Unspecified') AS department,
                coalesce(a.severity, 'Unknown') AS severity, count(*) AS alerts
         FROM Alert_Log a JOIN Prescription_Item i USING (item_id)
         JOIN Prescription p USING (prescription_id) JOIN Doctor d USING (doctor_id)
+        WHERE (%s::date IS NULL OR a.created_at >= %s)
         GROUP BY 1, 2 ORDER BY 1, 2
-    """).fetchall()
-
-
-def recent_overrides(conn):
-    return db.get_overridden_alerts(conn, limit=20)
-
-
-def risk_summary(conn):
-    """Mean model score and how many active alerts are high risk (score >= 0.66)."""
-    return conn.execute("""
-        SELECT avg(risk_score)::float AS mean_score,
-               count(*) FILTER (WHERE risk_score >= 0.66 AND NOT overridden) AS high_risk
-        FROM Alert_Log WHERE risk_score IS NOT NULL
-    """).fetchone()
+    """, (since, since)).fetchall()
 
 
 def top_signals(conn, limit=8):

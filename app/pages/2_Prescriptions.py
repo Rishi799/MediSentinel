@@ -1,4 +1,4 @@
-"""Prescriptions: build a prescription with a live safety preview, then save it through the trigger (Task C4)."""
+"""Create prescriptions, inspect safety results and browse prescription history."""
 
 import pandas as pd
 import streamlit as st
@@ -9,185 +9,229 @@ from medisentinel import constants, db
 from ml.score import alert_inputs, predict_risk
 
 conn = session.require_login()
+can_write = session.can_write()
+context = session.page_context("2_Prescriptions")
+patients = {patient["patient_id"]: patient for patient in db.list_patients(conn)}
 
-ui.page_header("Prescriptions", "Safety problems show up as you choose medicines. The database trigger makes the "
-                                "final check when you save.", eyebrow="Clinical")
+ui.page_header("Clinical workspace", "Prescriptions",
+               "Check new prescriptions against patient records and review saved medication orders.")
 
-tabs = st.tabs(["New prescription", "History"] if session.can_write() else ["History"])
-SEVERITY_RANK = {"MAJOR": 0, "MODERATE": 1, "MINOR": 2}
+tab_names = ["New prescription", "History"] if can_write else ["History"]
+if context.get("tab") in tab_names:
+    st.session_state["rx_tab"] = context["tab"]
+tabs = st.tabs(tab_names, key="rx_tab", on_change="rerun")
+history_tab = tabs[-1]
 
 
 def show_history():
-    recent = db.recent_prescriptions(conn, limit=50)
-    if not recent:
-        ui.empty_state("file", "No prescriptions yet", "Saved prescriptions appear here.")
+    if context:
+        st.session_state["rx_history_patient"] = context.get("patient_id")
+        for key in ("rx_history_search", "rx_history_status"):
+            st.session_state.pop(key, None)
+        st.session_state["rx_history_id"] = context.get("prescription_id")
+
+    with st.container(border=True, key="panel_rx_history"):
+        st.subheader("Prescription history")
+        search_col, patient_col, status_col = st.columns([1.65, 1.45, .9])
+        search = search_col.text_input("Search prescriptions", placeholder="Rx number, prescriber or medicine",
+                                       icon=":material/search:", key="rx_history_search")
+        patient_id = patient_col.selectbox("Patient", [None, *patients], key="rx_history_patient",
+                                           placeholder="All patients",
+                                           format_func=lambda value: ui.patient_label(patients[value])
+                                           if value in patients else "All patients")
+        status = status_col.selectbox("Status", [None, "ACTIVE", "STOPPED"], key="rx_history_status",
+                                      placeholder="All statuses",
+                                      format_func=lambda value: value.capitalize() if value else "All statuses")
+        focused_id = st.session_state.get("rx_linked_id")
+        if context:
+            focused_id = context.get("prescription_id")
+            st.session_state["rx_linked_id"] = focused_id
+        recent = db.recent_prescriptions(conn, limit=75, patient_id=patient_id, status=status, search=search)
+        if focused_id and all(row["prescription_id"] != focused_id for row in recent):
+            recent += db.recent_prescriptions(conn, limit=1, patient_id=patient_id, status=status,
+                                               search=search, prescription_id=focused_id)
+
+        if not recent:
+            st.info("No prescriptions match these filters.")
+            return
+        ui.prescription_table(recent, height=min(390, 40 + 36 * len(recent)))
+        st.caption("Up to 75 recent matching prescriptions. Use filters to narrow the results.")
+        by_id = {row["prescription_id"]: row for row in recent}
+        if st.session_state.get("rx_history_id") not in by_id:
+            st.session_state["rx_history_id"] = next(iter(by_id))
+        rx_id = st.selectbox(
+            "Prescription to inspect", list(by_id), key="rx_history_id",
+            format_func=lambda value: f"Rx #{value} · {by_id[value]['patient']} · "
+                                      f"{by_id[value]['prescribed_date']:%d %b %Y}",
+        )
+    with st.container(border=True, key="panel_rx_record"):
+        st.subheader(f"Prescription #{rx_id}")
+        selected = by_id[rx_id]
+        st.text(f"{selected['patient']} · {selected['doctor']} · {selected['status'] or 'Status unrecorded'}")
+        items, alerts = db.prescription_details(conn, rx_id)
+        if items:
+            st.dataframe(
+                pd.DataFrame(items), hide_index=True, width="stretch", alt="Prescribed medication items",
+                column_config={"medication": "Medicine", "dose": "Dose", "frequency": "Frequency",
+                               "start_date": st.column_config.DateColumn("Starts", format="DD MMM YYYY"),
+                               "end_date": st.column_config.DateColumn("Ends", format="DD MMM YYYY")},
+            )
+        st.markdown(f"**Recorded alerts ({len(alerts)})**")
+        for alert in alerts:
+            status = "Overridden" if alert["overridden"] else "Active"
+            ui.alert_card(alert, meta=f"Alert #{alert['alert_id']} · {status}")
+            if not alert["overridden"]:
+                if st.button(f"Review alert #{alert['alert_id']}", key=f"rx_history_alert_{alert['alert_id']}",
+                             type="tertiary", icon=":material/arrow_forward:"):
+                    session.open_page("3_Alerts", alert_id=alert["alert_id"])
+        if not alerts:
+            st.caption("No alerts were recorded for this order.")
+
+
+def show_safety_context(patient_id):
+    with st.container(border=True, key="panel_rx_context"):
+        st.subheader("Patient safety context")
+        profile = db.patient_profile(conn, patient_id) if patient_id is not None else None
+        if profile is None:
+            st.caption("Select a patient to review their current safety information.")
+            return
+        st.text(ui.patient_label(profile))
+        st.markdown("**Active medicines**")
+        ui.chips([f"{med['name']} {med['dose'] or ''}".strip() for med in profile["active_medicines"]],
+                 empty="No active medicines")
+        st.markdown("**Conditions**")
+        ui.chips(profile["conditions"])
+        st.markdown("**Allergies**")
+        ui.chips([item["substance"] or "Unknown substance" for item in profile["allergies"]],
+                 warn=True, empty="No allergies recorded")
+        if st.button("Open patient record", icon=":material/person:", key="rx_open_patient"):
+            session.open_page("1_Patients", patient_id=patient_id, tab="Patient records")
+
+
+def show_result(result):
+    rx_id, patient_name, alerts = result
+    with st.container(border=True, key="panel_rx_result"):
+        title, dismiss = st.columns([4, 1], vertical_alignment="center")
+        title.subheader(f"Prescription #{rx_id} saved")
+        if dismiss.button("Dismiss", key="rx_dismiss_result"):
+            st.session_state.pop("rx_result", None)
+            st.rerun()
+        st.text(patient_name)
+        if not alerts:
+            st.success("No safety rules triggered for the medicines in this prescription.")
+            return
+        majors = sum(alert["severity"] == "MAJOR" for alert in alerts)
+        st.warning(f"{len(alerts):,} safety alerts recorded, including {majors:,} major. Review before dispensing.")
+        inputs = {row["alert_id"]: row for row in alert_inputs(conn, [alert["alert_id"] for alert in alerts])}
+        for alert in alerts:
+            row = inputs.get(alert["alert_id"])
+            score = row["risk_score"] if row else None
+            live = False
+            if score is None and row:
+                try:
+                    score = round(predict_risk(row["features"]), 3)
+                    live = True
+                except (FileNotFoundError, ValueError):
+                    pass
+            summary, model = st.columns([2, 1], vertical_alignment="center")
+            with summary:
+                ui.alert_card(alert, meta=f"Alert #{alert['alert_id']}")
+                if st.button(f"Review alert #{alert['alert_id']}", key=f"rx_result_alert_{alert['alert_id']}",
+                             type="tertiary", icon=":material/arrow_forward:"):
+                    session.open_page("3_Alerts", alert_id=alert["alert_id"])
+            with model:
+                st.caption("Report seriousness model score" + (" · live estimate" if live else ""))
+                ui.risk_meter(score)
+
+
+def create_form():
+    doctors = {doctor["doctor_id"]: doctor for doctor in db.list_doctors(conn)}
+    medications = {
+        med["med_id"]: f"{med['name']} · {med['generic_name'] or 'No generic name'} · #{med['med_id']}"
+        for med in db.list_medications(conn)
+    }
+    if not patients or not doctors or not medications:
+        st.warning("Add patient, prescriber and medication records before creating a prescription.")
         return
-    for r in recent:
-        r["rx"] = f"RX-{r['prescription_id']:05d}"
-        r["date"] = f"{r['prescribed_date']:%d %b %Y}"
-        r["alert_pill"] = (ui.neutral_pill(f"{r['alerts']} alert" + ("s" if r["alerts"] != 1 else ""),
-                                           "#A94444", "#FCF2F2", "#F2D6D6") if r["alerts"]
-                           else ui.neutral_pill("Clear", "#2F7A5E", "#EFF8F4", "#CDE9DD"))
-        r["status_pill"] = ui.neutral_pill((r["status"] or "").capitalize())
-    ui.table(recent, [("rx", "Prescription", "strong"), ("date", "Date", "num"), ("patient", "Patient", ""),
-                      ("doctor", "Doctor", ""), ("medicines", "Medicines", ""), ("alert_pill", "Safety", "html"),
-                      ("status_pill", "Status", "html")])
-    st.caption("Latest 50 prescriptions.")
 
+    if context.get("patient_id") in patients:
+        st.session_state["rx_patient"] = context["patient_id"]
+        st.session_state.pop("rx_result", None)
+    if result := st.session_state.get("rx_result"):
+        show_result(result)
 
-def show_context(profile):
-    ui.label("Already taking · checked for interactions")
-    ui.chips([m["name"] for m in profile["active_medicines"]], empty="No active medicines")
-    ui.label("Conditions · checked for contraindications")
-    ui.chips(profile["conditions"], empty="None recorded")
-    ui.label("Allergies")
-    ui.chips([a["substance"] for a in profile["allergies"]], warn=True, empty="No known allergies")
-
-
-def empty_items():
-    return pd.DataFrame({"Medicine": pd.Series([None], dtype="object"), "Dose": pd.Series([""], dtype="object"),
-                         "Frequency": pd.Series([constants.FREQUENCIES[0]], dtype="object")})
-
-
-if session.can_write():
-    with tabs[0]:
-        patients = db.list_patients(conn)
-        doctors = db.list_doctors(conn)
-        medications = db.list_medications(conn)
-
-        if not patients or not doctors or not medications:
-            st.warning("Patients, doctors and medicines must exist before a prescription can be written.")
-        else:
-            patient_options = {f"{p['full_name']} · #{p['patient_id']}": p["patient_id"] for p in patients}
-            patient_labels = list(patient_options.keys())
-            doctor_options = {f"{d['full_name']} · {d['specialty'] or 'General'}": d["doctor_id"] for d in doctors}
-            med_options = {
-                (f"{m['name']} ({m['generic_name']})" if m.get("generic_name") else m["name"]): m["med_id"]
-                for m in medications
-            }
-
-            # a patient handed over from the Patients page is pre-selected
-            handover = st.session_state.pop("rx_patient_id", None)
-            if handover is not None:
-                st.session_state["rx_patient"] = next(
-                    (lbl for lbl, pid in patient_options.items() if pid == handover), patient_labels[0])
-            st.session_state.setdefault("rx_editor_version", 0)
-
-            form_col, side_col = st.columns([1.65, 1], gap="medium")
-
-            with form_col:
-                with st.container(border=True, key="card_1"):
-                    ui.card_title("New prescription", "Three steps: choose the patient, add the medicines, then check "
-                                                      "and save.")
-                    ui.label("1 · Patient and prescriber")
-                    p1, p2 = st.columns(2)
-                    patient_label = p1.selectbox("Patient", options=patient_labels, key="rx_patient")
-                    doctor_label = p2.selectbox("Prescribing doctor", options=list(doctor_options.keys()))
-                    patient_id = patient_options[patient_label]
-
-                    ui.label("2 · Medicines")
-                    st.caption(f"One row per medicine. Dose is a number and a unit ({', '.join(constants.DOSE_UNITS)}).")
-                    edited = st.data_editor(
-                        empty_items(), key=f"rx_items_{st.session_state['rx_editor_version']}",
-                        num_rows="dynamic", hide_index=True, width="stretch",
-                        column_config={
-                            "Medicine": st.column_config.SelectboxColumn(
-                                "Medicine", options=list(med_options.keys()), required=True, width=270),
-                            "Dose": st.column_config.TextColumn(
-                                "Dose", help=f"A number and a unit, e.g. 500 mg ({', '.join(constants.DOSE_UNITS)})",
-                                width=95),
-                            "Frequency": st.column_config.SelectboxColumn(
-                                "Frequency", options=list(constants.FREQUENCIES), required=True,
-                                default=constants.FREQUENCIES[0], width=140),
-                        })
-                    rows = [r for r in edited.to_dict("records") if r.get("Medicine") or (r.get("Dose") or "").strip()]
-                    items = [{"med_id": med_options.get(r.get("Medicine")), "dose": (r.get("Dose") or "").strip(),
-                              "frequency": r.get("Frequency")} for r in rows]
-
-                    ui.label("3 · Check and save")
-                    save = st.button("Check and save prescription", type="primary", icon=":material/verified_user:",
-                                     disabled=not rows, width="stretch")
-
-            profile = db.patient_profile(conn, patient_id)
-            preview = sorted(db.preview_conflicts(conn, patient_id, [i["med_id"] for i in items]),
-                             key=lambda a: SEVERITY_RANK.get(a["severity"], 3))
-
-            with side_col:
-                with st.container(border=True, key="card_2"):
-                    ui.card_title("Safety preview", "Updates as you choose medicines. Nothing is saved yet.")
-                    if not any(i["med_id"] for i in items):
-                        st.markdown('<span class="ms-muted">Choose a medicine to see interactions, contraindications '
-                                    'and allergies for this patient.</span>', unsafe_allow_html=True)
-                    elif not preview:
-                        st.success("No known problems for this patient.", icon=":material/verified:")
-                    else:
-                        majors = sum(1 for a in preview if a["severity"] == "MAJOR")
-                        st.warning(f"{len(preview)} problem(s) found, {majors} major.", icon=":material/warning:")
-                        ui.alert_list(preview)
-                with st.container(border=True, key="card_3"):
-                    ui.card_title(profile["full_name"], f"Patient #{profile['patient_id']} · "
-                                                        f"{ui.age_of(profile['date_of_birth'])} years")
-                    show_context(profile)
-
-            if save:
+    form_col, context_col = st.columns([1.65, 1], gap="medium")
+    with form_col:
+        with st.container(border=True, key="panel_rx_entry"):
+            st.subheader("New medication order")
+            patient_col, prescriber_col = st.columns(2)
+            patient_id = patient_col.selectbox(
+                "Patient", list(patients), index=None, key="rx_patient",
+                format_func=lambda value: ui.patient_label(patients[value]), placeholder="Select a patient",
+            )
+            doctor_id = prescriber_col.selectbox(
+                "Prescriber", list(doctors), index=None, placeholder="Select a prescriber",
+                format_func=lambda value: f"{doctors[value]['full_name']} · {doctors[value]['specialty'] or 'General'}",
+            )
+            count = st.number_input("Medication lines", min_value=1, max_value=6, value=1, step=1)
+            draft = st.session_state.get("rx_draft", 0)
+            with st.container():
+                items = []
+                for index in range(count):
+                    med_col, dose_col, freq_col = st.columns([2, 1, 1.25])
+                    item_key = f"{draft}_{index}"
+                    med_id = med_col.selectbox(
+                        f"Medicine {index + 1}", list(medications), index=None, format_func=medications.get,
+                        placeholder="Select medicine", key=f"rx_med_{item_key}",
+                    )
+                    dose = dose_col.text_input(f"Dose {index + 1}", placeholder="e.g. 5 mg",
+                                               key=f"rx_dose_{item_key}", max_chars=40)
+                    frequency = freq_col.selectbox(
+                        f"Frequency {index + 1}", constants.FREQUENCIES, index=None, key=f"rx_freq_{item_key}",
+                        placeholder="Select frequency",
+                    )
+                    items.append({"med_id": med_id, "dose": dose.strip(), "frequency": frequency})
+                submitted = st.button("Check and save", type="primary", icon=":material/verified_user:")
+            if submitted:
                 errors = validation.validate_items(items)
+                if patient_id is None or doctor_id is None:
+                    errors.insert(0, "Select a patient and a prescriber.")
                 if errors:
-                    with form_col:
-                        for err in errors:
-                            st.error(err, icon=":material/error:")
+                    for error in errors:
+                        st.error(error)
                 else:
                     try:
-                        prescription_id, alerts = db.create_prescription(
-                            conn, patient_id=patient_id, doctor_id=doctor_options[doctor_label], items=items)
-                        st.session_state["rx_result"] = (prescription_id, profile["full_name"], alerts)
-                        st.session_state["rx_editor_version"] += 1  # start the next prescription with an empty table
-                        st.rerun()
+                        rx_id, alerts = db.create_prescription(conn, patient_id, doctor_id, items)
                     except pg_errors.UniqueViolation:
-                        st.error("This medicine is already in the prescription")
+                        st.error("This medicine is already on the prescription.")
                     except pg_errors.InsufficientPrivilege:
-                        st.error("Your role is not allowed to do this")
-                    except Exception as e:
-                        st.error(f"Error creating prescription: {e}")
+                        st.error("Your role does not have permission to create prescriptions.")
+                    else:
+                        st.session_state["rx_result"] = (rx_id, patients[patient_id]["full_name"], alerts)
+                        st.session_state["rx_draft"] = draft + 1
+                        st.rerun()
 
-            result = st.session_state.pop("rx_result", None)
-            if result:
-                prescription_id, patient_name, alerts = result
-                with form_col:
-                    with st.container(border=True, key="card_4"):
-                        ui.card_title(f"Saved · RX-{prescription_id:05d}", f"For {patient_name}. Checked by the "
-                                                                           "database trigger.")
-                        if not alerts:
-                            st.success("No safety issues found.", icon=":material/verified:")
-                        else:
-                            majors = sum(1 for a in alerts if a["severity"] == "MAJOR")
-                            st.warning(f"{len(alerts)} alert(s) recorded, {majors} major. Review before dispensing.",
-                                       icon=":material/warning:")
-                            inputs = {row["alert_id"]: row for row in alert_inputs(
-                                conn, [alert["alert_id"] for alert in alerts])}
-                            for alert in alerts:
-                                row = inputs.get(alert["alert_id"])
-                                score = row["risk_score"] if row else None
-                                live = False
-                                if score is None and row:
-                                    try:
-                                        score = round(predict_risk(row["features"]), 3)
-                                        live = True
-                                    except (FileNotFoundError, ValueError):
-                                        pass
-                                card, meter = st.columns([2.2, 1], vertical_alignment="center")
-                                with card:
-                                    ui.alert_list([alert])
-                                with meter:
-                                    ui.risk_meter(score)
-                                    if live:
-                                        st.caption("Live model estimate")
-                            st.page_link("pages/3_Alerts.py", label="Review in Safety alerts",
-                                         icon=":material/arrow_forward:")
-                st.toast(f"RX-{prescription_id:05d} saved", icon=":material/check_circle:")
+    with context_col:
+        with st.container(border=True, key="panel_rx_preview"):
+            st.subheader("Safety preview")
+            chosen = [item["med_id"] for item in items if item["med_id"] is not None]
+            if patient_id is None or not chosen:
+                st.caption("Select a patient and at least one medicine to preview safety alerts.")
+            else:
+                preview = db.preview_conflicts(conn, patient_id, chosen)
+                if preview:
+                    rank = {severity: index for index, severity in enumerate(ui.SEVERITY_STYLE)}
+                    for alert in sorted(preview, key=lambda row: rank.get(row["severity"], len(rank))):
+                        ui.alert_card(alert)
+                else:
+                    st.success("No matching rules in this preview.")
+                st.caption("The database checks again when you save.")
+        show_safety_context(patient_id)
 
-    with tabs[1]:
-        show_history()
-else:
+
+if can_write and tabs[0].open:
     with tabs[0]:
-        st.caption("Read-only access: pharmacists can view prescriptions but not write them.")
+        create_form()
+if history_tab.open:
+    with history_tab:
         show_history()

@@ -1,4 +1,6 @@
-"""Drug safety data: openFDA labels and adverse-event reports from MongoDB, signals from PostgreSQL."""
+"""Explore local openFDA labels, report counts and stored reporting signals."""
+
+from urllib.parse import urlencode
 
 import altair as alt
 import pandas as pd
@@ -10,127 +12,165 @@ from ingestion import mongo_queries
 from medisentinel import db
 
 conn = session.require_login()
+ui.page_header("Surveillance", "Drug safety data",
+               "Explore openFDA label evidence, adverse-event reporting patterns and stored signals.")
 
-ui.page_header("Drug safety data", "openFDA drug labels and adverse-event reports stored in MongoDB: the "
-                                   "evidence behind the safety rules.", eyebrow="Surveillance")
+reports_tab, labels_tab, signals_tab = st.tabs(
+    ["Report activity", "Drug labels", "Adverse-reaction signals"], key="drug_data_tab", on_change="rerun",
+)
 
 
 @st.cache_data(ttl=600, show_spinner=False)
 def mongo_overview():
-    return (mongo_queries.collection_counts(), mongo_queries.top_reactions(10),
-            mongo_queries.top_reported_drugs(10))
+    return mongo_queries.collection_counts(), mongo_queries.top_reactions(10), mongo_queries.top_reported_drugs(10)
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=600, max_entries=48, show_spinner=False)
 def label_search(text):
-    return mongo_queries.find_labels(text, limit=8)
+    return mongo_queries.find_labels(text, limit=12)
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=600, max_entries=48, show_spinner=False)
 def drug_reactions(drug):
     return mongo_queries.reactions_for_drug(drug, 8)
 
 
-def bar_chart(rows, label, height=300):
-    """Single-series horizontal bars of report counts (one hue, sorted, with tooltips)."""
-    df = pd.DataFrame(rows).rename(columns={"_id": label, "report_count": "Reports"})
-    df[label] = df[label].astype(str).str.title()
+def bar_chart(rows, field, color):
+    data = pd.DataFrame(rows).rename(columns={"_id": field, "report_count": "Mentions"})
+    data[field] = data[field].astype(str).str.strip()
     chart = (
-        alt.Chart(df)
-        .mark_bar(color=ui.BRAND, cornerRadiusEnd=4, height=16)
+        alt.Chart(data)
+        .mark_bar(color=color, cornerRadiusEnd=4, height=16)
         .encode(
-            y=alt.Y(f"{label}:N", sort="-x", title=None,
-                    axis=alt.Axis(labelLimit=200, labelFontSize=12, labelColor="#3C4E63", ticks=False, domain=False,
-                                  labelPadding=8, minExtent=170)),
-            x=alt.X("Reports:Q", title=None,
-                    axis=alt.Axis(gridColor="#EEF3F7", labelColor="#8A98A8", domain=False, ticks=False,
-                                  tickMinStep=1, tickCount=5, format="~s")),
-            tooltip=[alt.Tooltip(f"{label}:N"), alt.Tooltip("Reports:Q", format=",")],
+            y=alt.Y(f"{field}:N", sort="-x", title=None, axis=alt.Axis(labelLimit=210)),
+            x=alt.X("Mentions:Q", axis=alt.Axis(gridColor="#e6eef2", tickMinStep=1)),
+            tooltip=[alt.Tooltip(f"{field}:N"), alt.Tooltip("Mentions:Q", format=",")],
         )
+        .properties(height=max(145, 25 * len(data)))
+        .configure_view(stroke=None)
     )
-    chart = ui.chart_style(chart, height)
-    st.altair_chart(chart, width="stretch", theme=None)
+    st.altair_chart(chart, width="stretch", alt=f"Most frequently mentioned entries by {field.lower()}")
 
 
-def short(text, limit=700):
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + " …"
+def show_report_activity():
+    try:
+        counts, reactions, drugs = mongo_overview()
+    except PyMongoError:
+        st.warning("The openFDA data store is temporarily unavailable.")
+        return
+    safety_count = conn.execute("SELECT count(*) AS total FROM Adverse_Signal").fetchone()["total"]
+    ui.kpi_grid([
+        ("Drug labels", counts["labels"], "openFDA label database", "accent"),
+        ("Adverse-event reports", counts["reports"], "Local openFDA report collection"),
+        ("Adverse-reaction signals", safety_count, "Stored medicine–reaction pairs"),
+    ])
+    left, right = st.columns(2, gap="medium")
+    for column, title, field, rows, color in (
+        (left, "Most reported reactions", "Reaction", reactions, ui.CHART_TEAL),
+        (right, "Most mentioned drugs", "Drug", drugs, ui.CHART_BLUE),
+    ):
+        with column:
+            with st.container(border=True, key=f"panel_mongo_{field.lower()}"):
+                st.subheader(title)
+                if rows:
+                    bar_chart(rows, field, color)
+                else:
+                    st.info("The local collection has no matching reports.")
+    st.caption("Counts are mentions in the local reports. Report frequency does not establish incidence or causality.")
 
 
-try:
-    counts, reactions, drugs = mongo_overview()
-except PyMongoError:
-    st.error("MongoDB is not reachable. Start the MongoDB service and reload this page.",
-             icon=":material/cloud_off:")
-    st.stop()
+def label_name(label):
+    fda = label.get("openfda") or {}
+    brand = ", ".join((fda.get("brand_name") or [])[:2])
+    generic = ", ".join((fda.get("generic_name") or [])[:2])
+    manufacturer = ", ".join((fda.get("manufacturer_name") or [])[:1])
+    return " · ".join(filter(None, (brand.title() or generic.title() or "Drug label", manufacturer)))
 
-signals = db.list_signals(conn, limit=20)
-k1, k2, k3 = st.columns(3)
-with k1:
-    ui.kpi("Drug labels", counts["labels"], "openFDA SPL · MongoDB", "database", "brand")
-with k2:
-    ui.kpi("Adverse-event reports", counts["reports"], "openFDA FAERS · MongoDB", "activity")
-with k3:
-    signal_total = conn.execute("SELECT count(*) AS n FROM Adverse_Signal WHERE prr >= 2").fetchone()["n"]
-    ui.kpi("Safety signals", signal_total, "PRR ≥ 2 · PostgreSQL", "alert")
 
-st.write("")
-c1, c2 = st.columns(2, gap="medium")
-with c1:
-    with st.container(border=True, key="card_1"):
-        ui.card_title("Most reported reactions", "MongoDB aggregation: $unwind → $group → $sort → $limit")
-        if reactions:
-            bar_chart(reactions, "Reaction")
-        else:
-            st.info("No reports loaded. Run ingestion/load_openfda.py.")
-with c2:
-    with st.container(border=True, key="card_2"):
-        ui.card_title("Most reported drugs", "Every drug named in a report, suspect or concomitant")
-        if drugs:
-            bar_chart(drugs, "Drug")
-        else:
-            st.info("No reports loaded. Run ingestion/load_openfda.py.")
-
-with st.container(border=True, key="card_3"):
-    ui.card_title("Drug label lookup", "Search the FDA label text that Phase 2 turns into interaction rules.")
-    query = st.text_input("Search a drug", placeholder="e.g. warfarin, ibuprofen, metformin",
-                          icon=":material/search:", label_visibility="collapsed")
-    if query.strip():
-        labels = label_search(query.strip())
+def show_labels():
+    with st.container(border=True, key="panel_label_search"):
+        st.subheader("Drug label lookup")
+        text = st.text_input("Brand or generic name", placeholder="For example, ibuprofen",
+                             icon=":material/search:").strip()
+        if not text:
+            st.caption("Enter the first letters of a medicine’s brand or generic name.")
+            return
+        try:
+            labels = label_search(text)
+        except PyMongoError:
+            st.warning("The openFDA data store is temporarily unavailable.")
+            return
         if not labels:
-            st.info(f"No openFDA label starts with “{query.strip()}”.")
-        for label in labels:
-            fda = label.get("openfda", {})
-            brand = ", ".join(fda.get("brand_name", [])[:2]) or "Unbranded"
-            generic = ", ".join(fda.get("generic_name", [])[:2]) or "-"
-            maker = ", ".join(fda.get("manufacturer_name", [])[:1])
-            with st.expander(f"{brand.title()} · {generic.lower()}" + (f" · {maker}" if maker else "")):
-                drug_class = ", ".join(fda.get("pharm_class_epc", [])[:2])
-                if drug_class:
-                    st.caption(drug_class)
-                if label.get("boxed_warning"):
-                    st.error(short(label["boxed_warning"][0], 500), icon=":material/warning:")
-                ui.label("Drug interactions")
-                st.write(short(label.get("drug_interactions", ["Not stated."])[0]))
-                if label.get("contraindications"):
-                    ui.label("Contraindications")
-                    st.write(short(label["contraindications"][0], 500))
-                reported = drug_reactions(fda.get("generic_name", [brand])[0])
-                if reported:
-                    ui.label("Reactions reported for this drug")
-                    bar_chart(reported, "Reaction", height=200)
+            st.info("No drug label in the local collection matches this search.")
+            return
+        options = {index: label for index, label in enumerate(labels)}
+        index = st.selectbox("Drug label", list(options),
+                             format_func=lambda value: f"{label_name(labels[value])} · {value + 1}")
+        label = options[index]
 
-with st.container(border=True, key="card_4"):
-    ui.card_title("Adverse-reaction signals", "A PRR above 2 with at least 3 reports is the usual threshold for "
-                                              "a signal.")
-    if not signals:
-        st.info("No signals computed yet.")
-    else:
-        rows = [{"medication": s["medication"], "reaction": s["reaction_term"].capitalize(),
-                 "reports": f"{s['report_count']:,}", "prr": f"{s['prr']:.2f}", "ror": f"{s['ror']:.2f}",
-                 "flag": ui.neutral_pill("Signal", "#A94444", "#FCF2F2", "#F2D6D6")
-                 if s["prr"] and s["prr"] >= 2 and (s["report_count"] or 0) >= 3
-                 else ui.neutral_pill("Below threshold")} for s in signals]
-        ui.table(rows, [("medication", "Medicine", "strong"), ("reaction", "Reaction", ""),
-                        ("reports", "Reports", "num"), ("prr", "PRR", "num"), ("ror", "ROR", "num"),
-                        ("flag", "Status", "html")])
+    label_col, reports_col = st.columns([1.45, 1], gap="medium")
+    with label_col:
+        with st.container(border=True, key="panel_label_evidence"):
+            st.subheader(label_name(label))
+            fda = label.get("openfda") or {}
+            generic_names = fda.get("generic_name") or []
+            metadata = [", ".join(generic_names[:2]), ", ".join((fda.get("pharm_class_epc") or [])[:2])]
+            if any(metadata):
+                st.caption(" · ".join(filter(None, metadata)))
+            for field, title in (("boxed_warning", "Boxed warning"),
+                                 ("drug_interactions", "Drug interactions"),
+                                 ("contraindications", "Contraindications")):
+                content = label.get(field) or []
+                if content:
+                    with st.expander(title, expanded=field == "drug_interactions"):
+                        st.text("\n\n".join(content), width="stretch")
+            if label_id := label.get("_id"):
+                params = urlencode({"search": f'id:"{label_id}"', "limit": 1})
+                st.link_button("Open source label", f"https://api.fda.gov/drug/label.json?{params}",
+                               icon=":material/open_in_new:")
+    with reports_col:
+        with st.container(border=True, key="panel_drug_report_activity"):
+            st.subheader("Reported reactions")
+            if not generic_names:
+                st.caption("This label has no generic name for matching the local reports.")
+            else:
+                try:
+                    matches = drug_reactions(generic_names[0])
+                except PyMongoError:
+                    st.warning("Report data is temporarily unavailable.")
+                else:
+                    if matches:
+                        bar_chart(matches, "Reaction", ui.CHART_TEAL)
+                    else:
+                        st.info("No matching reactions in the local reports.")
+
+
+def show_signals():
+    with st.container(border=True, key="panel_signal_registry"):
+        st.subheader("Signal registry")
+        search_col, count_col = st.columns([2, 1])
+        search = search_col.text_input("Medicine or reaction", placeholder="Search signal records",
+                                       icon=":material/search:")
+        min_reports = count_col.number_input("Minimum report count", min_value=0, value=0, step=1)
+        rows = db.list_signals(conn, limit=100, search=search, min_reports=min_reports or None)
+        if not rows:
+            st.info("No stored signals match these filters.")
+            return
+        frame = pd.DataFrame(rows)
+        frame[["prr", "ror"]] = frame[["prr", "ror"]].apply(pd.to_numeric)
+        st.dataframe(
+            frame, hide_index=True, width="stretch", row_height=36, alt="Filtered adverse-reaction signals",
+            column_config={
+                "medication": "Medicine", "reaction_term": "Reaction",
+                "report_count": st.column_config.NumberColumn("Reports", format="%d"),
+                "prr": st.column_config.NumberColumn("PRR", format="%.2f", help="Proportional reporting ratio"),
+                "ror": st.column_config.NumberColumn("ROR", format="%.2f", help="Reporting odds ratio"),
+            },
+        )
+        st.caption("Showing up to 100 matches, ranked by PRR. PRR and ROR describe reporting disproportionality.")
+
+
+for tab, render in ((reports_tab, show_report_activity), (labels_tab, show_labels), (signals_tab, show_signals)):
+    if tab.open:
+        with tab:
+            render()

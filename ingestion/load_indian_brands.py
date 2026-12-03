@@ -66,11 +66,12 @@ def main():
                 {"b": brand_id, "src": source_ids}).rowcount
             contra += conn.execute(
                 "INSERT INTO Contraindication(med_id, condition_name, severity, source_label_id) "
-                "SELECT DISTINCT ON (lower(c.condition_name)) %(b)s, c.condition_name, c.severity, c.source_label_id "
+                "SELECT DISTINCT ON (lower(btrim(c.condition_name))) %(b)s, c.condition_name, c.severity, c.source_label_id "
                 "FROM Contraindication c WHERE c.med_id = ANY(%(src)s) AND NOT EXISTS ("
                 "  SELECT 1 FROM Contraindication x WHERE x.med_id = %(b)s "
-                "  AND lower(x.condition_name) = lower(c.condition_name)) "
-                "ORDER BY lower(c.condition_name), CASE c.severity WHEN 'MAJOR' THEN 0 ELSE 1 END",
+                "  AND lower(btrim(x.condition_name)) = lower(btrim(c.condition_name))) "
+                "ORDER BY lower(btrim(c.condition_name)), CASE c.severity WHEN 'MAJOR' THEN 0 ELSE 1 END "
+                "ON CONFLICT DO NOTHING",
                 {"b": brand_id, "src": source_ids}).rowcount
     print(f"Brands in file: {len(brands)} | new Medication rows: {added} | copied rules: {inter} interactions, "
           f"{contra} contraindications | brands whose generic is not in the catalogue: {no_rules}")

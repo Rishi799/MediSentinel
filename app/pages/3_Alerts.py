@@ -1,6 +1,4 @@
-"""Safety alerts: filter active alerts, override with a reason, and view the audit trail (Task C5)."""
-
-from html import escape
+"""Filter the alert queue, inspect evidence, and record doctor overrides."""
 
 import pandas as pd
 import streamlit as st
@@ -8,132 +6,166 @@ from psycopg import errors as pg_errors
 
 from app import session, ui
 from app.explain import explain_alert
-from ml.score import alert_inputs
 from medisentinel import db
+from ml.score import alert_inputs
 
 conn = session.require_login()
-is_doctor = session.get_role() == "doctor"
+context = session.page_context("3_Alerts")
+ui.page_header("Clinical workspace", "Safety alerts",
+               "Prioritize active alerts, inspect the supporting evidence and review override history.")
 
-ui.page_header("Safety alerts", "Raised only by the database trigger. A doctor may override an alert with a "
-                                "clinical reason, which is kept permanently.", eyebrow="Clinical")
+if flash := st.session_state.pop("alerts_flash", None):
+    st.success(flash)
 
-flash = st.session_state.pop("alerts_flash", None)
-if flash:
-    st.success(flash, icon=":material/check_circle:")
+if context:
+    st.session_state["alerts_tab"] = "Active queue"
+active_tab, audit_tab = st.tabs(["Active queue", "Override history"], key="alerts_tab", on_change="rerun")
 
-tab_active, tab_audit = st.tabs(["Active", "Override audit trail"])
+if active_tab.open:
+    with active_tab:
+        patients = {row["patient_id"]: ui.patient_label(row) for row in db.list_patients(conn)}
+        if context:
+            target_patient = context.get("patient_id")
+            st.session_state["alerts_patient"] = target_patient if target_patient in patients else None
+            for key in ("alerts_search", "alerts_severity", "alerts_type"):
+                st.session_state.pop(key, None)
 
-with tab_active:
-    patients = db.list_patients(conn)
-    patient_options = {"All patients": None}
-    patient_options.update({f"{p['full_name']} · #{p['patient_id']}": p["patient_id"] for p in patients})
+        with st.container(border=True, key="panel_alert_filters"):
+            search_col, patient_col, sort_col = st.columns([2, 1.5, 1.2])
+            query = search_col.text_input("Search alerts", placeholder="Alert number, medicine or message",
+                                          key="alerts_search", icon=":material/search:").strip().casefold()
+            patient_id = patient_col.selectbox("Patient", [None, *patients], key="alerts_patient",
+                                               placeholder="All patients",
+                                               format_func=lambda value: patients.get(value, "All patients"))
+            ordering = sort_col.selectbox("Sort by", ["Severity", "Most recent", "Highest model score"])
+            severity_col, type_col = st.columns(2)
+            severities = severity_col.multiselect("Severity", list(ui.SEVERITY_STYLE), key="alerts_severity",
+                                                  format_func=ui.severity_label, placeholder="All severities")
+            types = type_col.multiselect("Alert type", list(ui.ALERT_TYPE_LABEL), key="alerts_type",
+                                         format_func=ui.ALERT_TYPE_LABEL.get, placeholder="All types")
 
-    f1, f2, f3 = st.columns([2, 1.3, 1.5])
-    patient_label = f1.selectbox("Patient", options=list(patient_options.keys()))
-    severities = f2.multiselect("Severity", options=list(ui.SEVERITY_STYLE.keys()),
-                                format_func=lambda s: ui.SEVERITY_STYLE[s]["label"], placeholder="All severities")
-    types = f3.multiselect("Type", options=list(ui.ALERT_TYPE_LABEL.keys()),
-                           format_func=ui.ALERT_TYPE_LABEL.get, placeholder="All types")
+        alerts = [
+            alert for alert in db.get_active_alerts(conn, patient_id, priority=ordering == "Severity")
+            if (not severities or alert["severity"] in severities)
+            and (not types or alert["alert_type"] in types)
+            and (not query or query in " ".join(str(alert.get(key) or "") for key in
+                                               ("alert_id", "patient", "medication", "message")).casefold())
+        ]
+        if ordering == "Highest model score":
+            alerts.sort(key=lambda a: a["risk_score"] if a["risk_score"] is not None else -1, reverse=True)
 
-    alerts = db.get_active_alerts(conn, patient_id=patient_options[patient_label])
-    if severities:
-        alerts = [a for a in alerts if a["severity"] in severities]
-    if types:
-        alerts = [a for a in alerts if a["alert_type"] in types]
+        if not alerts:
+            st.info("No active alerts match these filters.")
+        else:
+            queue, detail_panel = st.columns([1.43, 1], gap="medium")
+            by_id = {alert["alert_id"]: alert for alert in alerts}
+            if context.get("alert_id") in by_id:
+                st.session_state["inspect_alert"] = context["alert_id"]
+            if st.session_state.get("inspect_alert") not in by_id:
+                st.session_state["inspect_alert"] = next(iter(by_id))
 
-    k1, k2, k3, k4 = st.columns(4)
-    with k1:
-        ui.kpi("Matching alerts", len(alerts), "Active, not overridden", "alert")
-    notes = {"MAJOR": "Avoid or change therapy", "MODERATE": "Monitor closely", "MINOR": "For information"}
-    for col, sev in zip((k2, k3, k4), ("MAJOR", "MODERATE", "MINOR")):
-        with col:
-            ui.kpi(ui.SEVERITY_STYLE[sev]["label"], sum(1 for a in alerts if a["severity"] == sev), notes[sev])
+            with queue:
+                with st.container(border=True, key="panel_alert_queue"):
+                    st.subheader("Review queue")
+                    major = sum(alert["severity"] == "MAJOR" for alert in alerts)
+                    st.caption(f"{len(alerts):,} matching active alerts · {major:,} major")
+                    alert_id = st.selectbox(
+                        "Alert to inspect", list(by_id), key="inspect_alert",
+                        format_func=lambda value: f"#{value} · {by_id[value]['medication']} · {by_id[value]['patient']}",
+                    )
+                    frame = pd.DataFrame(alerts)
+                    frame["severity"] = frame["severity"].map(ui.severity_label)
+                    frame["risk_score"] = pd.to_numeric(frame["risk_score"])
+                    st.dataframe(
+                        frame, hide_index=True, width="stretch", height=min(410, 40 + 36 * len(alerts)),
+                        row_height=36, alt="Filtered active safety alerts",
+                        column_order=["alert_id", "severity", "patient", "medication", "risk_score", "created_at"],
+                        column_config={
+                            "alert_id": st.column_config.NumberColumn("Alert #", format="%d", width="small"),
+                            "severity": "Severity", "patient": "Patient", "medication": "Medicine",
+                            "risk_score": st.column_config.NumberColumn("Model score", format="percent"),
+                            "created_at": st.column_config.DatetimeColumn("Raised", format="DD MMM YYYY, HH:mm"),
+                        },
+                    )
 
-    st.write("")
-    if not alerts:
-        ui.empty_state("check", "All clear", "No active alerts match these filters.")
-    else:
-        list_col, detail_col = st.columns([2.1, 1], gap="medium")
-        with list_col:
-            df = pd.DataFrame(alerts)
-            df["severity_label"] = df["severity"].map(lambda s: "● " + ui.SEVERITY_STYLE.get(s, {}).get("label", s))
-            df["type_label"] = df["alert_type"].map(ui.ALERT_TYPE_LABEL).fillna(df["alert_type"])
-            event = st.dataframe(
-                df[["alert_id", "severity_label", "patient", "medication", "type_label", "created_at"]],
-                hide_index=True, width="stretch", height=min(460, 40 + 36 * len(df)), row_height=36,
-                on_select="rerun", selection_mode="single-row", key="alert_table",
-                column_config={
-                    "alert_id": st.column_config.NumberColumn("Alert", format="#%d", width=70),
-                    "severity_label": st.column_config.TextColumn("Severity", width=95),
-                    "patient": "Patient", "medication": "Medicine", "type_label": "Type",
-                    "created_at": st.column_config.DatetimeColumn("Raised", format="DD MMM, HH:mm", width=105),
-                })
-            st.caption(f"{len(alerts)} alerts · select a row to review it")
-            picked = event.selection.rows
-            alert = alerts[picked[0]] if picked else alerts[0]
+            with detail_panel:
+                with st.container(border=True, key="panel_alert_inspection"):
+                    alert = by_id[alert_id]
+                    st.subheader(f"Alert #{alert_id}")
+                    ui.alert_card(alert, meta=f"{alert['patient']} · Rx #{alert['prescription_id']}")
+                    with st.container(horizontal=True, gap="small"):
+                        if st.button("Patient record", icon=":material/person:", key="alert_patient_record"):
+                            session.open_page("1_Patients", patient_id=alert["patient_id"], tab="Patient records")
+                        if st.button("Prescription", icon=":material/receipt_long:", key="alert_prescription"):
+                            session.open_page("2_Prescriptions", tab="History", prescription_id=alert["prescription_id"])
+                    detail = explain_alert(conn, alert_id)
+                    if detail:
+                        st.markdown("**Report seriousness model score**")
+                        ui.risk_meter(detail["score"])
+                        if detail["score"] is not None:
+                            st.caption("The model estimates report seriousness. Rule severity is shown on the alert.")
+                        with st.expander("Current model inputs", on_change="rerun", key="alert_model_inputs") as model:
+                            if model.open:
+                                inputs = alert_inputs(conn, [alert_id])
+                                if inputs:
+                                    age, sex, medicines, severity, pairs, signal = inputs[0]["features"]
+                                    st.write({"Age": f"{age:.0f} years", "Recorded sex": ("Male", "Female", "Other")[sex],
+                                              "Active medication entries": medicines,
+                                              "Strongest interaction": ("None", "Minor", "Moderate", "Major")[severity],
+                                              "Interacting pairs": pairs, "Known safety signal": bool(signal)})
+                                    st.caption("These inputs reflect the current record and can differ from the saved score’s inputs.")
+                        st.markdown("**Evidence**")
+                        st.text(detail["status"])
+                        if detail.get("sentence"):
+                            st.text(detail["sentence"], width="stretch")
+                        elif detail.get("source_id"):
+                            st.caption("No matching label excerpt is available.")
+                        if detail.get("brand"):
+                            st.caption(detail["brand"])
+                        if detail.get("source_id"):
+                            st.link_button("Open source label", detail["url"], icon=":material/open_in_new:")
 
-        with detail_col:
-            with st.container(border=True, key="card_1"):
-                ui.card_title(f"Alert #{alert['alert_id']}", f"{alert['patient']} · raised "
-                                                             f"{alert['created_at']:%d %b %Y, %H:%M}")
-                ui.alert_list([alert])
-                detail = explain_alert(conn, alert["alert_id"])
-                if detail:
-                    ui.label("Model risk score")
-                    ui.risk_meter(detail["score"], explain=True)
-                    inputs = alert_inputs(conn, [alert["alert_id"]])
-                    if inputs:
-                        ui.label("What the model looked at")
-                        ui.risk_factors(inputs[0]["features"])
-                    ui.label("Why this alert")
-                    st.caption(detail["status"])
-                    if detail.get("sentence"):
-                        st.markdown(f'<div class="ms-quote">{escape(detail["sentence"])}</div>',
-                                    unsafe_allow_html=True)
-                    elif detail.get("source_id"):
-                        st.caption("Matching sentence unavailable.")
-                    if detail.get("brand"):
-                        st.caption(f"Label: {detail['brand']}")
-                    if detail.get("source_id"):
-                        st.link_button(f"Source: openFDA label {detail['source_id']}", detail["url"],
-                                       icon=":material/open_in_new:")
-                if is_doctor:
-                    ui.label("Override")
-                    with st.form(f"override_{alert['alert_id']}", border=False, clear_on_submit=True):
-                        reason = st.text_area("Clinical reason", max_chars=500, label_visibility="collapsed",
-                                              placeholder="Clinical reason, e.g. short course under close INR "
-                                                          "monitoring; benefit outweighs risk.")
-                        submitted = st.form_submit_button("Override with this reason", type="primary",
-                                                          width="stretch")
-                    if submitted:
-                        if not reason or not reason.strip():
-                            st.error("A reason is required: an alert cannot be overridden without a clinical "
-                                     "justification.", icon=":material/error:")
-                        else:
-                            try:
-                                if db.override_alert(conn, alert["alert_id"], reason):
-                                    st.session_state["alerts_flash"] = (
-                                        f"Alert #{alert['alert_id']} overridden and added to the audit trail.")
-                                    st.rerun()
+                    if session.get_role() == "doctor":
+                        with st.expander("Record an override", icon=":material/fact_check:"):
+                            with st.form(f"override_{alert_id}", border=False, clear_on_submit=True):
+                                reason = st.text_area("Clinical justification", max_chars=500)
+                                submitted = st.form_submit_button(f"Override alert #{alert_id}", type="primary")
+                            if submitted:
+                                if not reason.strip():
+                                    st.error("Enter a clinical justification for the override.")
                                 else:
-                                    st.warning(f"Alert #{alert['alert_id']} was already overridden.")
-                            except pg_errors.InsufficientPrivilege:
-                                st.error("Your role is not allowed to do this")
-                    st.caption("The reason is stored permanently with the alert.")
-                else:
-                    st.caption("Only doctors can override alerts.")
+                                    try:
+                                        if db.override_alert(conn, alert_id, reason):
+                                            st.session_state["alerts_flash"] = f"Alert #{alert_id} moved to override history."
+                                            st.rerun()
+                                        st.warning("This alert has already been overridden.")
+                                    except pg_errors.InsufficientPrivilege:
+                                        st.error("Your role does not have permission to override this alert.")
+                    else:
+                        st.caption("Doctors can record an override.")
 
-with tab_audit:
-    trail = db.get_overridden_alerts(conn)
-    if not trail:
-        ui.empty_state("history", "No overrides yet", "Overridden alerts and their reasons appear here.")
-    else:
-        rows = [{"id": f"#{a['alert_id']}", "sev": ui.severity_pill(a["severity"]),
-                 "type": ui.ALERT_TYPE_LABEL.get(a["alert_type"], a["alert_type"]), "patient": a["patient"],
-                 "medication": a["medication"], "reason": a["override_reason"],
-                 "raised": f"{a['created_at']:%d %b, %H:%M}"} for a in trail]
-        ui.table(rows, [("id", "Alert", "num"), ("sev", "Severity", "html"), ("type", "Type", ""),
-                        ("patient", "Patient", "strong"), ("medication", "Medicine", ""),
-                        ("reason", "Override reason", ""), ("raised", "Raised", "num")])
-        st.caption("Alerts are never deleted. A doctor can change only the overridden flag and the reason "
-                   "(column-level GRANT in sql/roles.sql).")
+if audit_tab.open:
+    with audit_tab:
+        with st.container(border=True, key="panel_alert_audit"):
+            st.subheader("Override history")
+            trail = db.get_overridden_alerts(conn)
+            if trail:
+                frame = pd.DataFrame(trail)
+                frame["severity"] = frame["severity"].map(ui.severity_label)
+                frame["alert_type"] = frame["alert_type"].map(ui.ALERT_TYPE_LABEL).fillna(frame["alert_type"])
+                st.dataframe(
+                    frame, hide_index=True, width="stretch", alt="Recent override history",
+                    column_order=["alert_id", "severity", "alert_type", "patient", "medication",
+                                  "override_reason", "overridden_at", "overridden_by", "created_at"],
+                    column_config={
+                        "alert_id": st.column_config.NumberColumn("Alert #", format="%d"),
+                        "severity": "Severity", "alert_type": "Type", "patient": "Patient", "medication": "Medicine",
+                        "override_reason": st.column_config.TextColumn("Clinical justification", width="large"),
+                        "overridden_at": st.column_config.DatetimeColumn("Overridden", format="DD MMM YYYY, HH:mm"),
+                        "overridden_by": "Database login",
+                        "created_at": st.column_config.DatetimeColumn("Alert raised", format="DD MMM YYYY, HH:mm"),
+                    },
+                )
+                st.caption("Latest 50 overrides. Earlier records may have an unknown time or database login.")
+            else:
+                st.info("No overrides have been recorded.")

@@ -43,7 +43,7 @@ def plan_rows(rules, med_ids_by_generic):
                 skipped += 1
                 continue
             for med_id in drugs:
-                key = (med_id, rule["condition"].lower())
+                key = (med_id, rule["condition"].strip().lower())
                 old = contras.get(key)
                 if old is None or SEVERITY_RANK[rule["severity"]] > SEVERITY_RANK[old["severity"]]:
                     contras[key] = {"severity": rule["severity"], "source_label_id": rule["source_label_id"]}
@@ -76,7 +76,7 @@ def main():
         new_contra = sum(conn.execute(
             "INSERT INTO Contraindication(med_id, condition_name, severity, source_label_id) "
             "SELECT %s, %s, %s, %s WHERE NOT EXISTS (SELECT 1 FROM Contraindication "
-            "WHERE med_id = %s AND lower(condition_name) = %s)",
+            "WHERE med_id = %s AND lower(btrim(condition_name)) = %s) ON CONFLICT DO NOTHING",
             (med_id, cond, r["severity"], r["source_label_id"], med_id, cond)).rowcount
             for (med_id, cond), r in contras.items())
     totals = conn.execute("SELECT (SELECT count(*) FROM Interaction) AS i, "

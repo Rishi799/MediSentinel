@@ -54,7 +54,7 @@ def matching_sentence(label, section, mechanism, condition, severity):
 
 def explain_alert(conn, alert_id):
     alert = conn.execute("""
-        SELECT a.alert_type, a.message, a.severity, a.risk_score, i.med_id
+        SELECT a.*, i.med_id
         FROM Alert_Log a JOIN Prescription_Item i USING (item_id)
         WHERE a.alert_id = %s
     """, (alert_id,)).fetchone()
@@ -63,23 +63,25 @@ def explain_alert(conn, alert_id):
     explanation = {"score": alert["risk_score"], "message": alert["message"], "status": "Rule unavailable"}
     message = alert["message"] or ""
     condition = None
-    if alert["alert_type"] == "INTERACTION" and message.startswith(INTERACTION_PREFIX):
-        other = message.removeprefix(INTERACTION_PREFIX)
-        rules = interaction_rules(conn, alert, other)
-        section = "drug_interactions"
-    elif alert["alert_type"] == "CONTRA" and message.startswith(CONTRA_PREFIX):
-        condition = message.removeprefix(CONTRA_PREFIX)
-        rules = contraindication_rules(conn, alert, condition)
-        section = "contraindications"
-    elif alert["alert_type"] == "ALLERGY":
+    if alert["alert_type"] == "ALLERGY":
         explanation["status"] = "Recorded patient allergy"
         return explanation
+    subject = alert.get("rule_subject")
+    if alert["alert_type"] == "INTERACTION" and (subject or message.startswith(INTERACTION_PREFIX)):
+        section = "drug_interactions"
+        rules = None if subject else interaction_rules(conn, alert, message.removeprefix(INTERACTION_PREFIX))
+    elif alert["alert_type"] == "CONTRA" and (subject or message.startswith(CONTRA_PREFIX)):
+        condition = subject or message.removeprefix(CONTRA_PREFIX)
+        section = "contraindications"
+        rules = None if subject else contraindication_rules(conn, alert, condition)
     else:
         return explanation
-    if len(rules) != 1:
-        return explanation
-
-    rule = rules[0]
+    if subject:
+        rule = {"source_label_id": alert["source_label_id"], "mechanism": alert["rule_evidence"]}
+    else:
+        if len(rules) != 1:
+            return explanation
+        rule = rules[0]
     source_id = rule["source_label_id"]
     if not source_id:
         explanation.update(status="Curated rule", sentence=rule["mechanism"])

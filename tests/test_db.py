@@ -129,8 +129,8 @@ def test_dashboard_summaries(pharmacist):
     assert counts["active_alerts"] == sum(r["n"] for r in db.alert_breakdown(pharmacist))
     recent = db.recent_prescriptions(pharmacist, limit=3)
     assert 0 < len(recent) <= 3 and all(r["medicines"] for r in recent)
-    prrs = [s["prr"] for s in db.list_signals(pharmacist, limit=5)]
-    assert prrs and prrs == sorted(prrs, reverse=True)  # strongest signals first
+    prrs = [signal["prr"] for signal in db.list_signals(pharmacist, limit=5)]
+    assert prrs and prrs == sorted(prrs, reverse=True)
 
 
 def test_patient_profile_shows_what_the_trigger_checks(doctor, med, new_patient):
@@ -149,6 +149,74 @@ def test_override_appears_in_audit_trail(doctor, med, new_patient):
     db.override_alert(doctor, alerts[0]["alert_id"], "Short course, monitored")
     trail = {a["alert_id"]: a["override_reason"] for a in db.get_overridden_alerts(doctor)}
     assert trail[alerts[0]["alert_id"]] == "Short course, monitored"
+
+
+@pytest.fixture
+def upgraded_schema(doctor):
+    installed = doctor.execute(
+        "SELECT to_regclass('public.v_patient_active_medication') AS installed"
+    ).fetchone()["installed"]
+    if installed is None:
+        pytest.skip("Apply the DBMS integrity migration to test its PostgreSQL constraints.")
+
+
+@pytest.mark.usefixtures("upgraded_schema")
+def test_database_rejects_empty_prescription(doctor, new_patient):
+    with pytest.raises(psycopg.errors.CheckViolation) as violation:
+        doctor.execute("INSERT INTO Prescription(patient_id, doctor_id) VALUES (%s, %s)",
+                       (new_patient, first_doctor(doctor)))
+    assert violation.value.diag.constraint_name == "prescription_requires_item"
+
+
+@pytest.mark.usefixtures("upgraded_schema")
+def test_interactions_require_overlapping_dates_and_are_deduplicated(doctor, med, new_patient):
+    clinician = first_doctor(doctor)
+    warfarin = med("Warfarin")
+    aspirin = {"med_id": med("Aspirin"), "dose": "75 mg", "frequency": "once daily"}
+    with doctor.transaction():
+        rx = doctor.execute("INSERT INTO Prescription(patient_id, doctor_id) VALUES (%s, %s) "
+                            "RETURNING prescription_id", (new_patient, clinician)).fetchone()
+        doctor.execute("INSERT INTO Prescription_Item(prescription_id, med_id, start_date, end_date) "
+                       "VALUES (%s, %s, CURRENT_DATE - 30, CURRENT_DATE - 1)",
+                       (rx["prescription_id"], warfarin))
+    assert db.patient_profile(doctor, new_patient)["active_medicines"] == []
+    _, alerts = db.create_prescription(doctor, new_patient, clinician, [aspirin])
+    assert [alert["alert_type"] for alert in alerts] == ["CONTRA"]
+
+    for _ in range(2):
+        db.create_prescription(doctor, new_patient, clinician,
+                               [{"med_id": warfarin, "dose": "5 mg", "frequency": "once daily"}])
+    _, alerts = db.create_prescription(doctor, new_patient, clinician, [aspirin])
+    assert [alert["alert_type"] for alert in alerts] == ["INTERACTION", "CONTRA"]
+
+
+@pytest.mark.usefixtures("upgraded_schema")
+def test_alert_evidence_is_a_snapshot_and_override_is_audited(doctor, admin, med, new_patient):
+    from app.explain import explain_alert
+
+    warfarin, aspirin = med("Warfarin"), med("Aspirin")
+    with admin.transaction(force_rollback=True):
+        _, alerts = db.create_prescription(admin, new_patient, first_doctor(admin), [
+            {"med_id": warfarin, "dose": "5 mg", "frequency": "once daily"},
+            {"med_id": aspirin, "dose": "75 mg", "frequency": "once daily"},
+        ])
+        alert_id = next(row["alert_id"] for row in alerts if row["alert_type"] == "INTERACTION")
+        evidence = explain_alert(admin, alert_id)["sentence"]
+        admin.execute("UPDATE Interaction SET mechanism = 'Revised rule text' "
+                      "WHERE med_id_1 = %s AND med_id_2 = %s", tuple(sorted((warfarin, aspirin))))
+        assert evidence and explain_alert(admin, alert_id)["sentence"] == evidence
+
+    _, alerts = db.create_prescription(doctor, new_patient, first_doctor(doctor),
+                                       [{"med_id": aspirin, "dose": "75 mg", "frequency": "once daily"}])
+    alert_id = alerts[0]["alert_id"]
+    with pytest.raises(psycopg.errors.CheckViolation):
+        doctor.execute("UPDATE Alert_Log SET overridden = true, override_reason = %s WHERE alert_id = %s",
+                       (" \t", alert_id))
+    assert db.override_alert(doctor, alert_id, "Documented reason")
+    audit = next(row for row in db.get_overridden_alerts(doctor) if row["alert_id"] == alert_id)
+    assert audit["overridden_by"] == "ms_doctor" and audit["overridden_at"] is not None
+    with pytest.raises(psycopg.errors.CheckViolation):
+        doctor.execute("UPDATE Alert_Log SET override_reason = 'Changed later' WHERE alert_id = %s", (alert_id,))
 
 
 def test_preview_matches_what_the_trigger_raises(doctor, med, new_patient):

@@ -4,8 +4,11 @@ from html import escape
 
 import psycopg
 import streamlit as st
+from pymongo import MongoClient
+from pymongo.errors import PyMongoError
 
-from medisentinel import db
+from app import ui
+from medisentinel import config, db
 
 # Keys used in st.session_state
 SESSION_CONN = "db_conn"
@@ -78,12 +81,12 @@ def login(username: str, password: str) -> tuple[bool, str | None]:
     # Close any existing active connection
     logout(rerun=False)
 
-    clean_user = username.strip().lower() if username else ""
-    if clean_user in ("doctor", "pharmacist", "admin"):
-        clean_user = "ms_" + clean_user  # short form of the role login
-    password = password.strip() if password else ""  # copied passwords often carry a space or newline
+    clean_user = username.strip() if username else ""
     if not clean_user or not password:
         return False, "Please enter both username and password."
+
+    if clean_user not in db.ROLES:
+        return False, "Invalid username or password"
 
     try:
         conn = db.connect(clean_user, password)
@@ -107,9 +110,8 @@ def logout(rerun: bool = True) -> None:
             conn.close()
         except Exception:
             pass
-    st.session_state[SESSION_CONN] = None
-    st.session_state[SESSION_ROLE] = None
-    st.session_state[SESSION_USERNAME] = None
+    st.session_state.clear()
+    init_session()
     if rerun:
         st.rerun()
 
@@ -120,7 +122,7 @@ def require_login():
     Returns the active database connection when logged in.
     """
     if not is_logged_in():
-        st.warning("Sign in to view this page.", icon=":material/lock:")
+        st.warning("You must be signed in to view this page.", icon=":material/lock:")
         st.stop()
     return st.session_state[SESSION_CONN]
 
@@ -136,43 +138,43 @@ def require_role(*roles: str):
     return conn
 
 
+def open_page(page, **context):
+    """Pass selected records to another page in the current login session."""
+    st.session_state["workspace_navigation"] = (page, context)
+    st.switch_page(f"pages/{page}.py")
+
+
+def page_context(page):
+    pending = st.session_state.get("workspace_navigation")
+    if pending and pending[0] == page:
+        return st.session_state.pop("workspace_navigation")[1]
+    return {}
+
+
 def render_sidebar_status() -> None:
-    """Render consistent session info and a logout button in the Streamlit sidebar."""
+    """Show the current role and sign-out action."""
     if not is_logged_in():
         return
     role = get_role()
     user = get_username()
-    title = {"doctor": "Doctor", "pharmacist": "Pharmacist", "admin": "Administrator"}.get(role or "", "User")
-    access = "Read-only" if role == "pharmacist" else "Read & write"
+    label = ui.ROLE_LABEL.get(role, "Workspace user")
+    initials = {"doctor": "DR", "pharmacist": "PH", "admin": "AD"}.get(role, "MS")
     with st.sidebar:
-        st.markdown(
-            f'<div class="ms-account"><div class="ms-avatar">{escape(title[:2].upper())}</div>'
-            f'<div><div class="ms-account-name">{escape(title)}</div>'
-            f'<div class="ms-account-meta">{escape(user or "")} · {access}</div></div></div>',
-            unsafe_allow_html=True)
-        if st.button("Sign out", key="sidebar_logout_button", icon=":material/logout:", width="stretch"):
+        st.html(
+            f'<div class="ms-account"><span class="ms-avatar" aria-hidden="true">{initials}</span>'
+            f'<div><b>{label}</b><small>{escape(user or "")}</small></div></div>'
+        )
+        if st.button("Log out", key="sidebar_logout_button", icon=":material/logout:", width="stretch"):
             logout()
-        pg_ok = not getattr(get_connection(), "closed", True)
-        mongo_ok = _mongo_reachable()
-        rows = [("PostgreSQL", pg_ok, "Connected" if pg_ok else "Offline"),
-                ("MongoDB", mongo_ok, "Connected" if mongo_ok else "Offline")]
-        status = "".join(
-            f'<div class="ms-status-row"><span class="ms-status-dot" style="background:{"#4FAE8A" if ok else "#D46A6A"}">'
-            f'</span>{name}<span class="ms-status-val">{text}</span></div>' for name, ok, text in rows)
-        st.markdown(f'<div class="ms-status"><div class="ms-status-title">System status</div>{status}'
-                    f'<div class="ms-status-note">Every prescription is checked by the database trigger; '
-                    f'permissions are enforced by PostgreSQL.</div></div>', unsafe_allow_html=True)
+        mongo = "Connected" if _mongo_reachable() else "Unavailable"
+        st.caption(f"PostgreSQL connected · MongoDB {mongo.lower()}")
 
 
 @st.cache_data(ttl=30, show_spinner=False)
 def _mongo_reachable() -> bool:
-    """Quick MongoDB ping for the status panel (cached for 30 s)."""
-    from pymongo import MongoClient
-    from medisentinel import config
     try:
-        client = MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=800)
-        client.admin.command("ping")
-        client.close()
-        return True
-    except Exception:
+        with MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=800) as client:
+            client.admin.command("ping")
+    except PyMongoError:
         return False
+    return True

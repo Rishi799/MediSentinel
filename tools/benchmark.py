@@ -25,7 +25,8 @@ sys.path.insert(0, str(ROOT))
 from medisentinel import config  # noqa: E402
 
 PATIENTS, PRESCRIPTIONS, ITEMS_PER_RX, RUNS, TRIGGER_INSERTS = 20_000, 100_000, 3, 5, 300
-INDEXES = ["idx_presc_patient", "idx_item_med", "idx_interaction"]
+INDEXES = ["idx_presc_patient", "idx_item_med", "idx_interaction", "idx_interaction_med_2",
+           "idx_alert_item", "idx_alert_active_created"]
 
 
 def load_queries():
@@ -116,16 +117,12 @@ def main():
             params = {"patient": first + 123, "med": 2}
 
             with_idx = {name: measure(cur, sql, params) for name, sql in queries}
-            for index in INDEXES:
-                cur.execute(f"DROP INDEX {index}")
-            cur.execute("ALTER TABLE Interaction DROP CONSTRAINT uq_pair")
-            cur.execute("ANALYZE Prescription, Prescription_Item, Interaction")
-            without_idx = {name: measure(cur, sql, params) for name, sql in queries}
-            # the dropped indexes return with the rollback; recreate them for the trigger timing
-            cur.execute("CREATE INDEX idx_presc_patient ON Prescription(patient_id)")
-            cur.execute("CREATE INDEX idx_item_med ON Prescription_Item(med_id)")
-            cur.execute("CREATE INDEX idx_interaction ON Interaction(med_id_1, med_id_2)")
-            cur.execute("ANALYZE Prescription, Prescription_Item, Interaction")
+            with conn.transaction(force_rollback=True):
+                for index in INDEXES:
+                    cur.execute(f"DROP INDEX IF EXISTS {index}")
+                cur.execute("ALTER TABLE Interaction DROP CONSTRAINT uq_pair")
+                cur.execute("ANALYZE Prescription, Prescription_Item, Interaction, Alert_Log")
+                without_idx = {name: measure(cur, sql, params) for name, sql in queries}
 
             on_mean, on_p95 = trigger_latency(cur, first, enabled=True)
             off_mean, off_p95 = trigger_latency(cur, first, enabled=False)
