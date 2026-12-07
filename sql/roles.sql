@@ -34,10 +34,12 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ms_doctor;
 GRANT UPDATE (overridden, override_reason) ON Alert_Log TO ms_doctor;
 
 -- ---------- admin: full control (medication master, data loading, patient registration) ----------
-GRANT ALL ON ALL TABLES    IN SCHEMA public TO ms_admin;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO ms_admin;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ms_admin;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ms_admin;
 -- ...except prescribing: only a doctor may write a prescription (admin can still correct or remove one)
 REVOKE INSERT ON Prescription, Prescription_Item FROM ms_admin;
+REVOKE INSERT, UPDATE, TRUNCATE, REFERENCES, TRIGGER ON Alert_Log FROM ms_admin;
+GRANT UPDATE (risk_score) ON Alert_Log TO ms_admin;
 
 -- =====================================================================
 --  Patient role: each patient signs in as pt_<patient_id> and sees only

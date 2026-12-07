@@ -12,7 +12,9 @@ WHERE p.patient_id = %(patient)s AND NOT a.overridden;
 SELECT pi.med_id
 FROM Prescription_Item pi
 JOIN Prescription p ON p.prescription_id = pi.prescription_id
-WHERE p.patient_id = %(patient)s AND p.status = 'ACTIVE';
+WHERE p.patient_id = %(patient)s AND p.status = 'ACTIVE'
+  AND (pi.start_date IS NULL OR pi.start_date <= CURRENT_DATE)
+  AND (pi.end_date IS NULL OR pi.end_date >= CURRENT_DATE);
 
 -- name: Q3 interaction rule for one medicine pair (safety trigger)
 SELECT severity FROM Interaction

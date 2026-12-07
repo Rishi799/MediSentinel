@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from functools import lru_cache
 import json
+import os
 from pathlib import Path
 import re
 
@@ -33,6 +34,8 @@ PATTERNS = {
     for severity, words in LEXICON.items()
 }
 SEVERITY_RANK = {"MINOR": 1, "MODERATE": 2, "MAJOR": 3}
+RELATION = re.compile(r"\b(interact\w*|concomitant|co[- ]?administ\w*|contraindicat\w*|avoid|patients? with|monitor\w*|increase\w*|decrease\w*|risk)\b", re.I)
+NEGATED = re.compile(r"\b(no (?:known |significant )?interactions?|did not interact|not contraindicated)\b", re.I)
 
 
 def normalize(value):
@@ -82,14 +85,17 @@ def label_drugs(label):
 
 
 class Extractor:
-    def __init__(self, drugs, conditions, nlp):
+    def __init__(self, drugs, conditions, nlp, structured=False):
         self.nlp = nlp
         self.drugs = drugs
         self.conditions = conditions
         self.drug_matcher = make_matcher(nlp, drugs)
         self.condition_matcher = make_matcher(nlp, conditions)
+        self.structured = structured
 
     def predict(self, sentence, drug, kind, own_names=()):
+        if self.structured and (not RELATION.search(sentence) or NEGATED.search(sentence)):
+            return []
         if kind == "interaction":
             matches = find_mentions(sentence, self.nlp, self.drug_matcher, self.drugs)
             own = {self.drugs.get(name, name) for name in (*own_names, drug)}
@@ -97,10 +103,19 @@ class Extractor:
         else:
             matches = find_mentions(sentence, self.nlp, self.condition_matcher, self.conditions)
         severity, confidence = classify_severity(sentence)
+        if self.structured and matches:
+            doc = self.nlp(sentence)
+            aliases = self.drugs if kind == "interaction" else self.conditions
+            entities = {aliases.get(normalize(entity.text)) for entity in doc.ents}
+            if any(token.dep_ == "neg" and token.head.lemma_.lower() in {"interact", "contraindicate"}
+                   for token in doc):
+                return []
+            return [(match, severity, min(.98, confidence + (.06 if match in entities else 0)))
+                    for match in matches]
         return [(match, severity, confidence) for match in matches]
 
 
-def load_extractor():
+def load_extractor(structured=False):
     with db.connect_as("ms_pharmacist") as conn:
         rows = conn.execute("SELECT generic_name, name FROM Medication ORDER BY med_id").fetchall()
         conditions = db.list_conditions(conn)
@@ -111,7 +126,9 @@ def load_extractor():
             drugs.setdefault(normalize(row["name"]), normalize(row["generic_name"]))
     condition_aliases = {normalize(condition): normalize(condition)
                          for condition in (*BUILT_IN_CONDITIONS, *conditions)}
-    return Extractor(drugs, condition_aliases, language_model())
+    sci_model = os.environ.get("MS_SCI_MODEL") if structured else None
+    model = spacy.load(sci_model) if sci_model else language_model()
+    return Extractor(drugs, condition_aliases, model, structured=structured)
 
 
 def extract(labels, extractor, min_confidence=0.6):
@@ -148,21 +165,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--min-confidence", type=float, default=0.6)
+    parser.add_argument("--output", type=Path, default=RULES_PATH)
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     if not 0 <= args.min_confidence <= 1:
         parser.error("--min-confidence must be between 0 and 1")
-    extractor = load_extractor()
+    extractor = load_extractor(structured=True)
     with MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=5000) as client:
         collection = client[config.MONGO_DB].medication_labels
         labels = collection.find({}, {"openfda.generic_name": 1, **dict.fromkeys(SECTIONS, 1)})
         labels = labels.sort("_id", 1).limit(args.limit or 0)
         rules, totals = extract(labels, extractor, args.min_confidence)
-    RULES_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with RULES_PATH.open("w", encoding="utf-8") as output:
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = args.output.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as output:
         for rule in rules:
             output.write(json.dumps(rule, ensure_ascii=False) + "\n")
+    temporary.replace(args.output)
     print(f"Labels read: {totals['labels']:,} | Sentences: {totals['sentences']:,} | "
           f"Interaction rules: {totals['interaction']:,} | "
           f"Contraindication rules: {totals['contraindication']:,}")

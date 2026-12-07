@@ -29,7 +29,8 @@ MediSentinel/
 ├── reports/                 report chapters, paper sections, figures, screenshots
 ├── sql/
 │   ├── schema.sql           tables, keys, constraints, indexes, trigger, function, view
-│   ├── roles.sql            login roles ms_doctor / ms_pharmacist / ms_admin / ms_patient, rights and Row-Level Security
+│   ├── migrations/          transactional PostgreSQL upgrades
+│   ├── roles.sql            staff grants and Row-Level Security for pt_<patient_id> logins
 │   ├── seed_demo.sql        sample data (fires the safety trigger)
 │   ├── queries.sql          joins, subquery, aggregation, window function
 │   ├── benchmark.sql        EXPLAIN ANALYZE queries used by tools/benchmark.py
@@ -84,7 +85,7 @@ Run these in order after the Phase 1 data is loaded (each step can be re-run saf
 
 ```bash
 python -m nlp.extract_rules              # FDA label text → nlp/output/rules.jsonl
-python -m analytics.bridge               # rules → Interaction / Contraindication (with source_label_id)
+python -m analytics.bridge               # stage candidates for review
 python ingestion/load_indian_brands.py   # Indian brands (Dolo 650, Ecosprin …) + their generic's rules
 python -m analytics.signal_mining        # FAERS reports → PRR / ROR signals in Adverse_Signal
 python -m ml.score_alerts                # model risk score on every alert (Alert_Log.risk_score)
@@ -92,7 +93,7 @@ python -m nlp.evaluate --reviewed        # precision / recall / F1 against nlp/g
 python tools/benchmark.py                # index and trigger benchmarks → reports/benchmark_results.md
 ```
 
-To train the risk model again: `python -m ml.build_dataset` then `python -m ml.train_risk_model`.
+To train the calibrated risk model again, run `python -m ml.train_risk_model` after ingesting dated FAERS records.
 
 ## Run the app
 
@@ -114,6 +115,21 @@ login under **Patient login**, then sign in as `pt_<patient_id>` with that passw
 | Analytics | rules learned from FDA labels, risk-score distribution, signal map, alerts by department, override audit |
 | My health | patients only: their own profile, medicines, prescriptions and safety alerts (read only) |
 
+## Upgrade an existing PostgreSQL database
+
+Run the migration once from the project root as the PostgreSQL schema owner. The command prompts for the owner password and applies the changes in one transaction.
+
+```powershell
+psql -X -h localhost -U postgres -W -d medisentinel --single-transaction -v ON_ERROR_STOP=1 -f sql/migrations/001_database_integrity.sql
+```
+
+Fresh installations already include the migration through `sql/schema.sql`. If a legacy row violates a new constraint or a database lock times out, PostgreSQL rolls the upgrade back. Inspect the reported rows before retrying.
+
+- A committed prescription must have at least one medication line. Stopped orders and nonoverlapping treatment dates are excluded from interaction checks. Treatment end dates are inclusive.
+- Interaction and contraindication alerts created after the upgrade retain the matching rule details and source label ID when available.
+- Overrides record the PostgreSQL login and time of the change. The reason cannot be edited after the override. Legacy alerts retain their original data, including missing audit fields.
+- For the seeded database, run `python -m pytest` to exercise the integrity, trigger and role checks.
+
 ## Login roles
 
 | Role | Can |
@@ -122,13 +138,13 @@ login under **Patient login**, then sign in as `pt_<patient_id>` with that passw
 | `ms_pharmacist` | view only |
 | `ms_admin` | registers patients and creates their logins; medication master and data loading; everything except writing prescriptions |
 | `pt_<patient_id>` (group `ms_patient`) | view **only their own** record, prescriptions and alerts |
+| Portal patient account | review their own medication records, download lists, and submit feedback and side-effect reports |
 
 Work is split like a hospital: the **admin registers** a patient, a **doctor prescribes**. PostgreSQL enforces it:
 only `ms_admin` may INSERT into Patient, Patient_Condition and Allergy, and only `ms_doctor` into Prescription
 and Prescription_Item.
 
-Alerts are written **only by the safety trigger** (`SECURITY DEFINER`); no login can create,
-edit or delete an alert directly. A doctor can only mark one as overridden, with a reason.
+The safety trigger creates alerts. Doctors can record an override with a reason, pharmacists can read alerts, and administrators can update model scores or delete records for data maintenance.
 
 A patient's limits are enforced by PostgreSQL, not the app: **Row-Level Security** policies on
 Patient, Patient_Condition, Allergy, Prescription, Prescription_Item and Alert_Log return only rows
@@ -163,3 +179,30 @@ Phase 2: spaCy/scispaCy (NLP), scikit-learn (ML)
 | | Rishi Agarwal | Person A – repo lead, database & integration |
 | | Sambhav | Person B – data & NoSQL |
 | | Priyanshi Gupta | Person C – application & AI |
+
+## Database extensions and the patient portal
+
+After installing the dependencies and bootstrapping the staff database, fill in `.env` using `.env.example`. Run `python -m tools.migrate` as the database owner. It prompts for the database owner password if `PGPASSWORD` has not been supplied. Use SCRAM service passwords, keep them distinct and place them in a secret store for deployments.
+
+- Run `python -m tools.migrate --portal-roles` to provision the two portal service roles.
+- On a database containing the three synthetic seed patients, run `python -m tools.migrate --seed-portal-demo` after setting `MS_PORTAL_DEMO_PASSWORD`. This creates `demo_ravi`, `demo_sara` and `demo_john`. Initial sign-in requires changing the password.
+- Staff and patient app → `python -m streamlit run app/Home.py --server.port 8501`. All users sign in on the same screen. Staff roles use their assigned PostgreSQL logins. Patient accounts enter the patient workspace through the patient authentication service. Reserve the three staff usernames for staff accounts.
+- PostgreSQL verification → `python -m pytest -q`. SQLite demo without a server → `python tools/run_demo.py`.
+
+For FDA surveillance, choose a separate MongoDB database and checkpoint if you want to retain an earlier import.
+
+```shell
+python -m ingestion.load_openfda --reports 500000 --labels all
+python -m ingestion.load_medications
+python -m analytics.signal_mining
+python -m nlp.extract_rules
+python -m analytics.bridge
+python -m analytics.bridge --review 1 APPROVED
+python -m analytics.bridge --promote-approved
+python -m ml.train_risk_model --sample 20000
+python -m ml.score_alerts
+```
+
+Review candidates through `ms_ext.rule_review` before approving a specific ID. The example ID in the review command is illustrative. Use the same database, archive directory and checkpoint to resume an interrupted bulk import. `OPENFDA_API_KEY` is optional for bulk mode. Set `MS_SCI_MODEL` to an installed spaCy-compatible biomedical model to enable scientific NER in the extractor. A dependency/regex extraction path is available without this model.
+
+The database keys, portal data flow, clinician binding and operational limits are in [Database extensions](docs/dbms-expansion.md). See the local [performance report](docs/performance.md) and [model card](ml/model_card.md).

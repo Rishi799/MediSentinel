@@ -20,7 +20,10 @@ data/
 build/
 
 # project documents (kept locally, not on GitHub)
-docs/
+/docs/*
+!/docs/baseline.md
+!/docs/dbms-expansion.md
+!/docs/performance.md
 
 # Phase 2 generated extraction output
 nlp/output/

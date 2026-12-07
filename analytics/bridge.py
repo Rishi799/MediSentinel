@@ -1,4 +1,4 @@
-"""Load the rules extracted from FDA labels (nlp/output/rules.jsonl) into PostgreSQL.
+"""Stage FDA label candidates and promote only explicitly reviewed rules.
 
 Interaction pairs are stored once with the smaller med_id first (the schema's CHECK), curated rules are
 never overwritten, and every rule keeps the openFDA label it came from in source_label_id.
@@ -13,6 +13,10 @@ from medisentinel import db
 
 RULES_PATH = Path(__file__).resolve().parent.parent / "nlp" / "output" / "rules.jsonl"
 SEVERITY_RANK = {"MAJOR": 3, "MODERATE": 2, "MINOR": 1}
+
+
+def rank(rule):
+    return SEVERITY_RANK[rule["severity"]], rule.get("confidence", 0.6)
 
 
 def plan_rows(rules, med_ids_by_generic):
@@ -35,56 +39,74 @@ def plan_rows(rules, med_ids_by_generic):
                         continue
                     key = (min(a, b), max(a, b))
                     old = interactions.get(key)
-                    if old is None or SEVERITY_RANK[rule["severity"]] > SEVERITY_RANK[old["severity"]]:
+                    if old is None or rank(rule) > rank(old):
                         interactions[key] = {"severity": rule["severity"], "mechanism": rule["mechanism"],
-                                             "source_label_id": rule["source_label_id"]}
+                                             "source_label_id": rule["source_label_id"], "confidence": rule.get("confidence", 0.6)}
         else:
             if not drugs:
                 skipped += 1
                 continue
             for med_id in drugs:
-                key = (med_id, rule["condition"].lower())
+                key = (med_id, rule["condition"].strip().lower())
                 old = contras.get(key)
-                if old is None or SEVERITY_RANK[rule["severity"]] > SEVERITY_RANK[old["severity"]]:
-                    contras[key] = {"severity": rule["severity"], "source_label_id": rule["source_label_id"]}
+                if old is None or rank(rule) > rank(old):
+                    contras[key] = {"severity": rule["severity"], "source_label_id": rule["source_label_id"],
+                                    "confidence": rule.get("confidence", 0.6), "mechanism": rule.get("mechanism")}
     return interactions, contras, skipped
+
+
+def stage(conn, source):
+    with source.open(encoding="utf-8") as output:
+        rules = [json.loads(line) for line in output if line.strip()]
+    aliases = defaultdict(set)
+    for row in conn.execute("SELECT med_id,generic_name,name FROM Medication"):
+        for name in (row["generic_name"],row["name"]):
+            if name:
+                aliases[name.strip().lower()].add(row["med_id"])
+    pairs, conditions, skipped = plan_rows(rules, aliases)
+    rows = [("interaction", a, b, None, rule["severity"], rule["mechanism"], rule["confidence"],
+             rule["source_label_id"]) for (a,b),rule in pairs.items()]
+    rows += [("contraindication", med, None, condition, rule["severity"], rule["mechanism"], rule["confidence"],
+              rule["source_label_id"]) for (med,condition),rule in conditions.items()]
+    return rows, skipped
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true", help="count what would be loaded, change nothing")
+    parser.add_argument("--rules", type=Path, default=RULES_PATH)
+    commands = parser.add_mutually_exclusive_group()
+    commands.add_argument("--dry-run", action="store_true")
+    commands.add_argument("--review", nargs=2, metavar=("RULE_ID","DECISION"))
+    commands.add_argument("--promote-approved", action="store_true")
     args = parser.parse_args()
-
-    rules = [json.loads(line) for line in RULES_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
-    conn = db.connect_as("ms_admin")  # only the admin may write the knowledge tables
-    med_ids = defaultdict(list)
-    for row in conn.execute("SELECT med_id, lower(generic_name) AS g FROM Medication WHERE generic_name IS NOT NULL"):
-        med_ids[row["g"]].append(row["med_id"])
-
-    interactions, contras, skipped = plan_rows(rules, med_ids)
-    print(f"Rules read: {len(rules):,} | not in the Medication table: {skipped:,} | "
-          f"interaction pairs: {len(interactions):,} | contraindications: {len(contras):,}")
-    if args.dry_run:
-        return
-
-    with conn.transaction():
-        new_inter = sum(conn.execute(
-            "INSERT INTO Interaction(med_id_1, med_id_2, severity, mechanism, source_label_id) "
-            "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (med_id_1, med_id_2) DO NOTHING",
-            (a, b, r["severity"], r["mechanism"], r["source_label_id"])).rowcount
-            for (a, b), r in interactions.items())
-        new_contra = sum(conn.execute(
-            "INSERT INTO Contraindication(med_id, condition_name, severity, source_label_id) "
-            "SELECT %s, %s, %s, %s WHERE NOT EXISTS (SELECT 1 FROM Contraindication "
-            "WHERE med_id = %s AND lower(condition_name) = %s)",
-            (med_id, cond, r["severity"], r["source_label_id"], med_id, cond)).rowcount
-            for (med_id, cond), r in contras.items())
-    totals = conn.execute("SELECT (SELECT count(*) FROM Interaction) AS i, "
-                          "(SELECT count(*) FROM Contraindication) AS c").fetchone()
-    print(f"Inserted {new_inter:,} interactions and {new_contra:,} contraindications "
-          f"(existing and curated rules kept). Totals now: {totals['i']:,} interactions, "
-          f"{totals['c']:,} contraindications.")
-    conn.close()
+    with db.connect_as("ms_admin") as conn:
+        if args.review:
+            candidate, decision = args.review
+            if not candidate.isdecimal() or decision.upper() not in ("APPROVED","REJECTED"):
+                parser.error("Review requires a numeric rule ID and APPROVED or REJECTED.")
+            changed = conn.execute("SELECT ms_ext.review_rule(%s,%s) AS result",
+                                   (int(candidate),decision.upper())).fetchone()["result"]
+            print("Review recorded." if changed else "No pending candidate with that ID.")
+            return
+        if args.promote_approved:
+            pending = conn.execute("SELECT rule_id FROM ms_ext.rule_review WHERE status='APPROVED' "
+                                   "AND promoted_at IS NULL ORDER BY rule_id").fetchall()
+            count = sum(conn.execute("SELECT ms_ext.promote_rule(%s) AS result",
+                                     (row["rule_id"],)).fetchone()["result"] for row in pending)
+            print(f"Processed {count:,} approved rules and re-scanned affected active orders.")
+            return
+        rows, skipped = stage(conn, args.rules)
+        print(f"Resolved candidates: {len(rows):,} | unmatched extracted rules: {skipped:,}")
+        if args.dry_run:
+            return
+        with conn.transaction(), conn.cursor() as cur:
+            cur.executemany("""
+                INSERT INTO ms_ext.rule_review(kind,med_id,other_med_id,condition_name,severity,evidence,
+                    confidence,source_label_id,source,license)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'FDA openFDA drug labeling','openFDA terms of service')
+                ON CONFLICT DO NOTHING
+            """, rows)
+            print(f"Staged {cur.rowcount:,} new candidates. Their status is PENDING.")
 
 
 if __name__ == "__main__":

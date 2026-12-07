@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
 
 import streamlit as st
 
-from app import session, ui
+from app import patient_portal, session, ui
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -84,9 +84,13 @@ def login_page():
                         '<h2 class="ms-signin-title">Welcome back</h2>'
                         '<p class="ms-signin-sub">Staff sign in with their role login, patients with pt_ and their patient number.</p>',
                         unsafe_allow_html=True)
-            with st.form("login_form", border=False):
-                username = st.text_input("Username", placeholder="ms_doctor")
-                password = st.text_input("Password", type="password", placeholder="Your role password")
+            if st.session_state.pop("patient_password_changed", False):
+                st.success("Password updated. Sign in with your new password.")
+            if st.session_state.pop("patient_session_expired", False):
+                st.info("Your session expired. Please sign in again.")
+            with st.form("login_form", border=False, clear_on_submit=True):
+                username = st.text_input("Username", placeholder="ms_doctor", max_chars=64)
+                password = st.text_input("Password", type="password", placeholder="Your role password", max_chars=256)
                 submit = st.form_submit_button("Sign in", type="primary", width="stretch")
             if submit:
                 success, error_msg = session.login(username, password)
@@ -98,30 +102,34 @@ def login_page():
                         'on your role.</div>', unsafe_allow_html=True)
 
 
-if not session.is_logged_in():
-    nav = st.navigation([st.Page(login_page, title="Sign in", icon=":material/login:")], position="hidden")
-else:
+role = session.get_role()
+if role is not None:
     st.logo(str(APP_DIR / "assets" / "logo.svg"), icon_image=str(APP_DIR / "assets" / "icon.svg"),
             size="large")
-    pages = APP_DIR / "pages"
-    if session.get_role() == "patient":
-        nav = st.navigation([st.Page(pages / "6_My_Health.py", title="My health",
-                                     icon=":material/favorite:", default=True)])
+if role is None:
+    nav = st.navigation([st.Page(login_page, title="Sign in", icon=":material/login:")], position="hidden")
+elif role == "patient":
+    if session.patient_token():
+        nav = st.navigation([st.Page(patient_portal.render, title="Patient workspace")], position="hidden")
     else:
-        nav = st.navigation({
-            "Overview": [
-                st.Page(pages / "0_Dashboard.py", title="Dashboard", icon=":material/space_dashboard:", default=True),
-            ],
-            "Clinical": [
-                st.Page(pages / "1_Patients.py", title="Patients", icon=":material/group:"),
-                st.Page(pages / "2_Prescriptions.py", title="Prescriptions", icon=":material/prescriptions:"),
-                st.Page(pages / "3_Alerts.py", title="Safety alerts", icon=":material/notifications:"),
-            ],
-            "Surveillance": [
-                st.Page(pages / "4_Drug_Safety.py", title="Drug safety data", icon=":material/monitoring:"),
-                st.Page(pages / "5_Analytics.py", title="Analytics", icon=":material/insights:"),
-            ],
-        })
-    session.render_sidebar_status()
+        nav = st.navigation([st.Page(APP_DIR / "pages" / "6_My_Health.py", title="My health",
+                                     icon=":material/favorite:")])
+else:
+    pages = APP_DIR / "pages"
+    nav = st.navigation({
+        "Overview": [
+            st.Page(pages / "0_Dashboard.py", title="Dashboard", icon=":material/space_dashboard:", default=True),
+        ],
+        "Clinical": [
+            st.Page(pages / "1_Patients.py", title="Patients", icon=":material/group:"),
+            st.Page(pages / "2_Prescriptions.py", title="Prescriptions", icon=":material/prescriptions:"),
+            st.Page(pages / "3_Alerts.py", title="Safety alerts", icon=":material/notifications:"),
+        ],
+        "Surveillance": [
+            st.Page(pages / "4_Drug_Safety.py", title="Drug safety data", icon=":material/monitoring:"),
+            st.Page(pages / "5_Analytics.py", title="Analytics", icon=":material/insights:"),
+        ],
+    })
 
+session.render_sidebar_status()
 nav.run()

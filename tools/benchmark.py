@@ -25,7 +25,8 @@ sys.path.insert(0, str(ROOT))
 from medisentinel import config  # noqa: E402
 
 PATIENTS, PRESCRIPTIONS, ITEMS_PER_RX, RUNS, TRIGGER_INSERTS = 20_000, 100_000, 3, 5, 300
-INDEXES = ["idx_presc_patient", "idx_item_med", "idx_interaction"]
+INDEXES = ["idx_presc_patient", "idx_item_med", "idx_interaction", "idx_interaction_med_2",
+           "idx_alert_item", "idx_alert_active_created"]
 
 
 def load_queries():
@@ -56,7 +57,7 @@ def measure(cur, sql, params):
     return statistics.median(times), nodes
 
 
-def bulk_load(cur):
+def bulk_load(cur, *, prescriptions=PRESCRIPTIONS, seed_alerts=True):
     cur.execute("ALTER TABLE Prescription_Item DISABLE TRIGGER trg_medication_safety")
     cur.execute("""INSERT INTO Patient(full_name, date_of_birth, gender, renal_function, hepatic_function)
                    SELECT 'Benchmark patient ' || g, DATE '1940-01-01' + (g * 7 %% 25000),
@@ -68,16 +69,17 @@ def bulk_load(cur):
     cur.execute("""INSERT INTO Prescription(patient_id, doctor_id)
                    SELECT %s + (g %% %s), d.ids[1 + g %% cardinality(d.ids)]
                    FROM generate_series(1, %s) g, (SELECT array_agg(doctor_id) AS ids FROM Doctor) d""",
-                (first, PATIENTS, PRESCRIPTIONS))
+                (first, PATIENTS, prescriptions))
     cur.execute("""INSERT INTO Prescription_Item(prescription_id, med_id, dose, frequency)
                    SELECT p.prescription_id, m.ids[1 + ((p.prescription_id * 7 + k * 13) %% cardinality(m.ids))],
                           '10 mg', 'once daily'
                    FROM Prescription p, generate_series(0, %s) k, (SELECT array_agg(med_id) AS ids FROM Medication) m
                    WHERE p.patient_id >= %s
                    ON CONFLICT (prescription_id, med_id) DO NOTHING""", (ITEMS_PER_RX - 1, first))
-    cur.execute("""INSERT INTO Alert_Log(item_id, alert_type, severity, message)
-                   SELECT item_id, 'INTERACTION', 'MODERATE', 'benchmark'
-                   FROM Prescription_Item WHERE item_id % 10 = 0""")
+    if seed_alerts:
+        cur.execute("""INSERT INTO Alert_Log(item_id, alert_type, severity, message)
+                       SELECT item_id, 'INTERACTION', 'MODERATE', 'benchmark'
+                       FROM Prescription_Item WHERE item_id % 10 = 0""")
     cur.execute("ALTER TABLE Prescription_Item ENABLE TRIGGER trg_medication_safety")
     cur.execute("ANALYZE Patient, Prescription, Prescription_Item, Interaction, Alert_Log")
     cur.execute("""SELECT (SELECT count(*) FROM Patient) AS patients, (SELECT count(*) FROM Prescription) AS rx,
@@ -116,16 +118,12 @@ def main():
             params = {"patient": first + 123, "med": 2}
 
             with_idx = {name: measure(cur, sql, params) for name, sql in queries}
-            for index in INDEXES:
-                cur.execute(f"DROP INDEX {index}")
-            cur.execute("ALTER TABLE Interaction DROP CONSTRAINT uq_pair")
-            cur.execute("ANALYZE Prescription, Prescription_Item, Interaction")
-            without_idx = {name: measure(cur, sql, params) for name, sql in queries}
-            # the dropped indexes return with the rollback; recreate them for the trigger timing
-            cur.execute("CREATE INDEX idx_presc_patient ON Prescription(patient_id)")
-            cur.execute("CREATE INDEX idx_item_med ON Prescription_Item(med_id)")
-            cur.execute("CREATE INDEX idx_interaction ON Interaction(med_id_1, med_id_2)")
-            cur.execute("ANALYZE Prescription, Prescription_Item, Interaction")
+            with conn.transaction(force_rollback=True):
+                for index in INDEXES:
+                    cur.execute(f"DROP INDEX IF EXISTS {index}")
+                cur.execute("ALTER TABLE Interaction DROP CONSTRAINT uq_pair")
+                cur.execute("ANALYZE Prescription, Prescription_Item, Interaction, Alert_Log")
+                without_idx = {name: measure(cur, sql, params) for name, sql in queries}
 
             on_mean, on_p95 = trigger_latency(cur, first, enabled=True)
             off_mean, off_p95 = trigger_latency(cur, first, enabled=False)
