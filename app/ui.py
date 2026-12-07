@@ -47,7 +47,7 @@ SEVERITY_STYLE = {
 }
 SUCCESS = {"color": "#4FAE8A", "bg": "#EFF8F4", "text": "#2F7A5E", "border": "#CDE9DD"}
 ALERT_TYPE_LABEL = {"INTERACTION": "Drug interaction", "CONTRA": "Contraindication", "ALLERGY": "Allergy"}
-ROLE_LABEL = {"doctor": "Doctor", "pharmacist": "Pharmacist", "admin": "Administrator"}
+ROLE_LABEL = {"doctor": "Doctor", "pharmacist": "Pharmacist", "admin": "Administrator", "patient": "Patient"}
 
 # Line icons (Lucide, ISC licence), drawn with the current text colour.
 _ICONS = {

@@ -1,17 +1,21 @@
 """PostgreSQL functions shared by the app, the scripts and the tests.
 
 Every function takes a connection from connect(). The role that logged in on that
-connection (ms_doctor, ms_pharmacist, ms_admin) decides what the database allows,
+connection (ms_doctor, ms_pharmacist, ms_admin, or a patient login pt_<id>) decides what the database allows,
 so permissions are enforced by PostgreSQL itself (see sql/roles.sql).
 Rows come back as dicts. All values are passed as query parameters, never pasted
 into the SQL text, which rules out SQL injection.
 """
+import re
+
 import psycopg
+from psycopg import sql
 from psycopg.rows import dict_row
 
 from medisentinel import config
 
 ROLES = {"ms_doctor": "doctor", "ms_pharmacist": "pharmacist", "ms_admin": "admin"}
+PATIENT_LOGIN = re.compile(r"^pt_(\d+)$")  # pt_7 is the login of patient 7
 _PRESCRIBE_LOCK = 1  # namespace for the per-patient advisory lock
 
 
@@ -34,8 +38,89 @@ def connect_as(role):
 
 
 def role_of(conn):
-    """'doctor', 'pharmacist' or 'admin' for the logged-in role, None for any other login."""
-    return ROLES.get(conn.info.user)
+    """'doctor', 'pharmacist', 'admin' or 'patient' for the logged-in role, None for any other login.
+
+    A patient is a pt_<patient_id> login that is a member of the ms_patient group role.
+    """
+    user = conn.info.user
+    if user in ROLES:
+        return ROLES[user]
+    if PATIENT_LOGIN.match(user) and conn.execute(
+            "SELECT pg_has_role(current_user, 'ms_patient', 'MEMBER') AS ok").fetchone()["ok"]:
+        return "patient"
+    return None
+
+
+def patient_login_name(patient_id):
+    return f"pt_{int(patient_id)}"
+
+
+def my_patient_id(conn):
+    """The patient_id of a signed-in patient (from the login name), None for staff."""
+    match = PATIENT_LOGIN.match(conn.info.user)
+    return int(match.group(1)) if match else None
+
+
+def my_alerts(conn):
+    """Safety alerts on the signed-in patient's own prescriptions, newest first.
+
+    Lists its columns: a patient may not read override_reason or risk_score, and
+    Row-Level Security already limits the rows to this patient's own.
+    """
+    return conn.execute(
+        "SELECT a.alert_id, m.name AS medication, a.alert_type, a.severity, a.message, "
+        "       a.created_at, a.overridden "
+        "FROM Alert_Log a "
+        "JOIN Prescription_Item pi ON pi.item_id = a.item_id "
+        "JOIN Medication m ON m.med_id = pi.med_id "
+        "ORDER BY a.created_at DESC").fetchall()
+
+
+def my_prescriptions(conn):
+    """The signed-in patient's prescriptions with doctor and medicines (RLS keeps them to their own)."""
+    return conn.execute(
+        "SELECT p.prescription_id, p.prescribed_date, p.status, d.full_name AS doctor, "
+        "       string_agg(m.name || ' ' || coalesce(pi.dose, '') || "
+        "                  coalesce(' · ' || pi.frequency, ''), ', ' ORDER BY m.name) AS medicines "
+        "FROM Prescription p "
+        "JOIN Doctor d ON d.doctor_id = p.doctor_id "
+        "JOIN Prescription_Item pi ON pi.prescription_id = p.prescription_id "
+        "JOIN Medication m ON m.med_id = pi.med_id "
+        "GROUP BY p.prescription_id, d.full_name "
+        "ORDER BY p.prescribed_date DESC, p.prescription_id DESC").fetchall()
+
+
+def patient_login_exists(conn, patient_id):
+    return conn.execute("SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = %s) AS ok",
+                        (patient_login_name(patient_id),)).fetchone()["ok"]
+
+
+def set_patient_login(conn, patient_id, password):
+    """Create the login pt_<patient_id> (or reset its password). Run as ms_admin.
+
+    Returns the login name. Raises ValueError for a short password or an unknown patient.
+    """
+    if not password or len(password) < 8:
+        raise ValueError("the password needs at least 8 characters")
+    if conn.execute("SELECT 1 FROM Patient WHERE patient_id = %s", (patient_id,)).fetchone() is None:
+        raise ValueError("no such patient")
+    name = patient_login_name(patient_id)
+    # role names and passwords cannot be query parameters in CREATE/ALTER ROLE,
+    # so they are quoted safely by psycopg.sql instead of pasted into the text
+    if patient_login_exists(conn, patient_id):
+        statement = sql.SQL("ALTER ROLE {} WITH LOGIN PASSWORD {}")
+    else:
+        statement = sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE ms_patient")
+    conn.execute(statement.format(sql.Identifier(name), sql.Literal(password)))
+    return name
+
+
+def remove_patient_login(conn, patient_id):
+    """Drop the patient's login (their data stays). Returns False if they had none."""
+    if not patient_login_exists(conn, patient_id):
+        return False
+    conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(patient_login_name(patient_id))))
+    return True
 
 
 def list_doctors(conn):

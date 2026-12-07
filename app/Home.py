@@ -82,7 +82,7 @@ def login_page():
         with st.container(key="login_card"):
             st.markdown(f'<div class="ms-signin-badge">{ui.icon("lock", 14)}Secured by PostgreSQL roles</div>'
                         '<h2 class="ms-signin-title">Welcome back</h2>'
-                        '<p class="ms-signin-sub">Sign in with the database login for your role.</p>',
+                        '<p class="ms-signin-sub">Staff sign in with their role login, patients with pt_ and their patient number.</p>',
                         unsafe_allow_html=True)
             with st.form("login_form", border=False):
                 username = st.text_input("Username", placeholder="ms_doctor")
@@ -104,20 +104,24 @@ else:
     st.logo(str(APP_DIR / "assets" / "logo.svg"), icon_image=str(APP_DIR / "assets" / "icon.svg"),
             size="large")
     pages = APP_DIR / "pages"
-    nav = st.navigation({
-        "Overview": [
-            st.Page(pages / "0_Dashboard.py", title="Dashboard", icon=":material/space_dashboard:", default=True),
-        ],
-        "Clinical": [
-            st.Page(pages / "1_Patients.py", title="Patients", icon=":material/group:"),
-            st.Page(pages / "2_Prescriptions.py", title="Prescriptions", icon=":material/prescriptions:"),
-            st.Page(pages / "3_Alerts.py", title="Safety alerts", icon=":material/notifications:"),
-        ],
-        "Surveillance": [
-            st.Page(pages / "4_Drug_Safety.py", title="Drug safety data", icon=":material/monitoring:"),
-            st.Page(pages / "5_Analytics.py", title="Analytics", icon=":material/insights:"),
-        ],
-    })
+    if session.get_role() == "patient":
+        nav = st.navigation([st.Page(pages / "6_My_Health.py", title="My health",
+                                     icon=":material/favorite:", default=True)])
+    else:
+        nav = st.navigation({
+            "Overview": [
+                st.Page(pages / "0_Dashboard.py", title="Dashboard", icon=":material/space_dashboard:", default=True),
+            ],
+            "Clinical": [
+                st.Page(pages / "1_Patients.py", title="Patients", icon=":material/group:"),
+                st.Page(pages / "2_Prescriptions.py", title="Prescriptions", icon=":material/prescriptions:"),
+                st.Page(pages / "3_Alerts.py", title="Safety alerts", icon=":material/notifications:"),
+            ],
+            "Surveillance": [
+                st.Page(pages / "4_Drug_Safety.py", title="Drug safety data", icon=":material/monitoring:"),
+                st.Page(pages / "5_Analytics.py", title="Analytics", icon=":material/insights:"),
+            ],
+        })
     session.render_sidebar_status()
 
 nav.run()

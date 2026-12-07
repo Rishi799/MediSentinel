@@ -13,7 +13,7 @@ conn = session.require_login()
 ui.page_header("Prescriptions", "Safety problems show up as you choose medicines. The database trigger makes the "
                                 "final check when you save.", eyebrow="Clinical")
 
-tabs = st.tabs(["New prescription", "History"] if session.can_write() else ["History"])
+tabs = st.tabs(["New prescription", "History"] if session.can_prescribe() else ["History"])
 SEVERITY_RANK = {"MAJOR": 0, "MODERATE": 1, "MINOR": 2}
 
 
@@ -49,7 +49,7 @@ def empty_items():
                          "Frequency": pd.Series([constants.FREQUENCIES[0]], dtype="object")})
 
 
-if session.can_write():
+if session.can_prescribe():
     with tabs[0]:
         patients = db.list_patients(conn)
         doctors = db.list_doctors(conn)

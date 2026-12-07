@@ -102,7 +102,7 @@ def generate_synthetic_data(num_patients: int = 100, num_prescriptions: int = 30
         allergies = [(m_id, random.choice(ALLERGY_REACTIONS)) for m_id in allergy_meds]
 
         p_id = db.add_patient(
-            doc_conn,
+            admin_conn,  # only the admin registers patients; doctors prescribe below
             full_name=full_name,
             dob=dob,
             gender=gender,

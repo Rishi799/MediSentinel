@@ -29,7 +29,7 @@ MediSentinel/
 ├── reports/                 report chapters, paper sections, figures, screenshots
 ├── sql/
 │   ├── schema.sql           tables, keys, constraints, indexes, trigger, function, view
-│   ├── roles.sql            login roles ms_doctor / ms_pharmacist / ms_admin and their rights
+│   ├── roles.sql            login roles ms_doctor / ms_pharmacist / ms_admin / ms_patient, rights and Row-Level Security
 │   ├── seed_demo.sql        sample data (fires the safety trigger)
 │   ├── queries.sql          joins, subquery, aggregation, window function
 │   ├── benchmark.sql        EXPLAIN ANALYZE queries used by tools/benchmark.py
@@ -101,26 +101,40 @@ streamlit run app/Home.py
 ```
 
 Sign in with `ms_doctor`, `ms_pharmacist` or `ms_admin` and the matching password from your `.env`.
+To try the patient view, sign in as `ms_admin`, open a patient on the Patients page and create their
+login under **Patient login**, then sign in as `pt_<patient_id>` with that password.
 
 | Page | What it shows |
 |---|---|
 | Dashboard | headline numbers, active alerts by type and severity, latest alerts and prescriptions |
-| Patients | searchable records, a profile with conditions, allergies, active medicines and alerts; registration form |
+| Patients | searchable records, a profile with conditions, allergies, active medicines and alerts; registration form with optional patient login (admin) |
 | Prescriptions | new prescription beside the patient's safety context, the trigger's verdict as alert cards; history |
 | Safety alerts | filters by patient, severity and type; doctor override with a reason; override audit trail |
 | Drug safety data | openFDA labels and adverse-event reports from MongoDB, label lookup, PRR/ROR signals |
 | Analytics | rules learned from FDA labels, risk-score distribution, signal map, alerts by department, override audit |
+| My health | patients only: their own profile, medicines, prescriptions and safety alerts (read only) |
 
 ## Login roles
 
 | Role | Can |
 |---|---|
-| `ms_doctor` | add patients, write prescriptions, view and override alerts |
+| `ms_doctor` | write prescriptions, view patients, view and override alerts |
 | `ms_pharmacist` | view only |
-| `ms_admin` | everything, including the medication master and data loading |
+| `ms_admin` | registers patients and creates their logins; medication master and data loading; everything except writing prescriptions |
+| `pt_<patient_id>` (group `ms_patient`) | view **only their own** record, prescriptions and alerts |
+
+Work is split like a hospital: the **admin registers** a patient, a **doctor prescribes**. PostgreSQL enforces it:
+only `ms_admin` may INSERT into Patient, Patient_Condition and Allergy, and only `ms_doctor` into Prescription
+and Prescription_Item.
 
 Alerts are written **only by the safety trigger** (`SECURITY DEFINER`); no login can create,
 edit or delete an alert directly. A doctor can only mark one as overridden, with a reason.
+
+A patient's limits are enforced by PostgreSQL, not the app: **Row-Level Security** policies on
+Patient, Patient_Condition, Allergy, Prescription, Prescription_Item and Alert_Log return only rows
+of `current_patient_id()` (read from the `pt_<id>` login name), and column grants hide the clinical
+`override_reason` and `risk_score`. No table or the ER design changed. The safety trigger runs as the
+table owner, so RLS never hides an allergy or interaction from it.
 
 ## Data model
 

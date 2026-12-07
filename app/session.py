@@ -45,7 +45,7 @@ def get_connection():
 
 
 def get_role() -> str | None:
-    """Return the normalized role string ('doctor', 'pharmacist', 'admin') or None."""
+    """Return the normalized role string ('doctor', 'pharmacist', 'admin', 'patient') or None."""
     if not is_logged_in():
         return None
     return st.session_state.get(SESSION_ROLE)
@@ -58,10 +58,20 @@ def get_username() -> str | None:
     return st.session_state.get(SESSION_USERNAME)
 
 
+def can_register_patients() -> bool:
+    """Only the admin registers patients (the database grants INSERT on Patient to ms_admin alone)."""
+    return get_role() == "admin"
+
+
+def can_prescribe() -> bool:
+    """Only a doctor writes prescriptions (the database grants INSERT on Prescription to ms_doctor alone)."""
+    return get_role() == "doctor"
+
+
 def can_write() -> bool:
     """Return True if the current user role is authorized to perform write operations.
 
-    Doctors and admins have write access; pharmacists have read-only access.
+    Doctors and admins have write access; pharmacists and patients are read-only.
     """
     return get_role() in ("doctor", "admin")
 
@@ -142,8 +152,9 @@ def render_sidebar_status() -> None:
         return
     role = get_role()
     user = get_username()
-    title = {"doctor": "Doctor", "pharmacist": "Pharmacist", "admin": "Administrator"}.get(role or "", "User")
-    access = "Read-only" if role == "pharmacist" else "Read & write"
+    title = {"doctor": "Doctor", "pharmacist": "Pharmacist", "admin": "Administrator",
+             "patient": "Patient"}.get(role or "", "User")
+    access = {"pharmacist": "Read-only", "patient": "Own record only"}.get(role, "Read & write")
     with st.sidebar:
         st.markdown(
             f'<div class="ms-account"><div class="ms-avatar">{escape(title[:2].upper())}</div>'

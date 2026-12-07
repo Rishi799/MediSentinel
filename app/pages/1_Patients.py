@@ -11,7 +11,9 @@ from app import session, ui, validation
 from medisentinel import constants, db
 
 conn = session.require_login()
-can_register = session.can_write()
+can_register = session.can_register_patients()
+can_prescribe = session.can_prescribe()
+is_admin = session.get_role() == "admin"
 
 ui.page_header("Patients", "Each profile holds what the safety trigger checks: conditions, allergies and the "
                            "medicines the patient already takes.", eyebrow="Clinical")
@@ -50,7 +52,7 @@ def show_profile(patient_id):
         f'<div class="ms-fact"><div class="ms-fact-k">Liver function</div><div class="ms-fact-v">'
         f'{escape((profile["hepatic_function"] or "-").capitalize())}</div></div></div>',
         unsafe_allow_html=True)
-    if can_register:
+    if can_prescribe:
         st.write("")
         prescribe_button(profile["patient_id"], "profile")
 
@@ -68,6 +70,36 @@ def show_profile(patient_id):
         ui.alert_list(alerts[:4], meta=lambda a: f"{a['created_at']:%d %b %Y, %H:%M}")
     else:
         st.markdown('<span class="ms-muted">None</span>', unsafe_allow_html=True)
+    if is_admin:
+        patient_login_panel(profile["patient_id"])
+
+
+def patient_login_panel(patient_id):
+    """Admin only: give this patient a read-only login (pt_<id>) for the My health page, or reset/remove it."""
+    login = db.patient_login_name(patient_id)
+    exists = db.patient_login_exists(conn, patient_id)
+    ui.label("Patient login")
+    st.markdown(f'<span class="ms-muted">{"Username" if exists else "No login yet. It will be"} '
+                f'<b>{login}</b>. The patient sees only their own record.</span>', unsafe_allow_html=True)
+    with st.form(f"patient_login_{patient_id}", border=False, clear_on_submit=True):
+        password = st.text_input("New password" if exists else "Password", type="password",
+                                 placeholder="At least 8 characters")
+        c1, c2 = st.columns(2)
+        save = c1.form_submit_button("Reset password" if exists else "Create login", type="primary",
+                                     width="stretch")
+        remove = c2.form_submit_button("Remove login", width="stretch", disabled=not exists)
+    if save:
+        try:
+            db.set_patient_login(conn, patient_id, password)
+            st.success(f"Login {login} is ready. Give the password to the patient in person.",
+                       icon=":material/check_circle:")
+        except ValueError as e:
+            st.error(str(e).capitalize() + ".", icon=":material/error:")
+        except pg_errors.InsufficientPrivilege:
+            st.error("The database refused: re-run sql/roles.sql so ms_admin can manage patient logins.",
+                     icon=":material/block:")
+    if remove and db.remove_patient_login(conn, patient_id):
+        st.success(f"Login {login} removed. The patient's record is unchanged.", icon=":material/check_circle:")
 
 
 # ---------------- records ----------------
@@ -107,7 +139,7 @@ with tabs[0]:
             else:
                 show_profile(selected_id)
 
-# ---------------- registration (doctors and admins) ----------------
+# ---------------- registration (admin only; doctors then prescribe) ----------------
 if can_register:
     with tabs[1]:
         known_conditions = db.list_conditions(conn)
@@ -160,10 +192,16 @@ if can_register:
                                          format_func=str.capitalize)
                 conditions = st.multiselect("Diagnosed conditions", options=known_conditions,
                                             placeholder="Choose conditions")
+                login_password = st.text_input(
+                    "Patient login password (optional)", type="password", placeholder="At least 8 characters",
+                    help="Fill this to also create the patient's own read-only login, pt_<patient number>. "
+                         "Leave empty to create it later from their profile.")
                 submitted = st.form_submit_button("Save patient", type="primary")
 
             if submitted:
                 errors = validation.validate_name(full_name) + validation.validate_dob(dob)
+                if login_password and len(login_password) < 8:
+                    errors.append("The patient login password needs at least 8 characters.")
                 if errors:
                     for err in errors:
                         st.error(err, icon=":material/error:")
@@ -174,7 +212,8 @@ if can_register:
                         patient_id = db.add_patient(conn, full_name=full_name.strip(), dob=dob, gender=gender,
                                                     renal=renal, hepatic=hepatic, conditions=tuple(conditions),
                                                     allergies=tuple(allergies))
-                        st.session_state["patient_saved"] = (patient_id, full_name.strip())
+                        login = db.set_patient_login(conn, patient_id, login_password) if login_password else None
+                        st.session_state["patient_saved"] = (patient_id, full_name.strip(), login)
                         st.toast(f"{full_name.strip()} registered", icon=":material/check_circle:")
                     except pg_errors.InsufficientPrivilege:
                         st.error("Your role is not allowed to do this")
@@ -184,7 +223,10 @@ if can_register:
             saved = st.session_state.get("patient_saved")
             if saved:
                 with st.container(border=True, key="card_4"):
-                    ui.card_title(f"Patient #{saved[0]} saved", f"{saved[1]} is ready for prescribing.")
-                    prescribe_button(saved[0], "saved")
+                    ui.card_title(f"Patient #{saved[0]} saved",
+                                  f"{saved[1]} is ready for a doctor to prescribe. " + (
+                                      f"Their login is {saved[2]}." if saved[2] else
+                                      "Create their login from the profile when needed."))
 else:
-    st.caption("Read-only access: pharmacists can view patients but not register them.")
+    st.caption("Patients are registered by the administrator; doctors then write their prescriptions."
+               if can_prescribe else "Read-only access: you can view patients but not register them.")

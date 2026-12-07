@@ -38,7 +38,7 @@ def med(doctor):
 @pytest.fixture
 def new_patient(doctor, admin):
     """A patient with a peptic ulcer, removed again (with everything that refers to them) after the test."""
-    patient_id = db.add_patient(doctor, "Test Patient", datetime.date(1960, 5, 1), "M", "normal", "normal",
+    patient_id = db.add_patient(admin, "Test Patient", datetime.date(1960, 5, 1), "M", "normal", "normal",
                                 conditions=["peptic ulcer"])
     yield patient_id
     with admin.transaction():
@@ -107,6 +107,18 @@ def test_override_needs_reason_and_happens_once(doctor, med, new_patient):
         db.override_alert(doctor, alert_id, "  ")
     assert db.override_alert(doctor, alert_id, "Benefit outweighs risk; monitored")
     assert not db.override_alert(doctor, alert_id, "again")
+
+
+def test_only_admin_registers_patients(doctor):
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        db.add_patient(doctor, "Not Allowed", datetime.date(1990, 1, 1), "F", "normal", "normal")
+
+
+def test_only_doctor_prescribes(admin, med, new_patient):
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        db.create_prescription(admin, new_patient, first_doctor(admin),
+                               [{"med_id": med("Aspirin"), "dose": "75 mg", "frequency": "once daily"}])
+    assert db.patient_profile(admin, new_patient)["active_medicines"] == []
 
 
 def test_pharmacist_cannot_write(pharmacist):
