@@ -8,12 +8,14 @@ from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 
 from app import ui
-from medisentinel import config, db
+from medisentinel import config, db, portal
+from medisentinel.staff_auth import allow_attempt, clear_client_attempts
 
 # Keys used in st.session_state
 SESSION_CONN = "db_conn"
 SESSION_ROLE = "user_role"
 SESSION_USERNAME = "username"
+PATIENT_TOKEN = "patient_portal_session"
 
 
 def init_session() -> None:
@@ -26,37 +28,34 @@ def init_session() -> None:
         st.session_state[SESSION_USERNAME] = None
 
 
-def is_logged_in() -> bool:
-    """Return True if an active, open database connection exists in session state."""
+def get_connection():
+    """Return the active staff database connection, if any."""
     init_session()
     conn = st.session_state.get(SESSION_CONN)
     if conn is None:
-        return False
+        return None
     if getattr(conn, "closed", False):
         st.session_state[SESSION_CONN] = None
         st.session_state[SESSION_ROLE] = None
         st.session_state[SESSION_USERNAME] = None
-        return False
-    return True
-
-
-def get_connection():
-    """Return the active psycopg connection or None if not logged in."""
-    if not is_logged_in():
         return None
-    return st.session_state.get(SESSION_CONN)
+    return conn
+
+
+def patient_token() -> str | None:
+    return st.session_state.get(PATIENT_TOKEN)
 
 
 def get_role() -> str | None:
-    """Return the normalized role string ('doctor', 'pharmacist', 'admin') or None."""
-    if not is_logged_in():
-        return None
-    return st.session_state.get(SESSION_ROLE)
+    """Return the role for the patient session or open staff connection."""
+    if patient_token():
+        return "patient"
+    return st.session_state.get(SESSION_ROLE) if get_connection() is not None else None
 
 
 def get_username() -> str | None:
     """Return the logged-in username (e.g. 'ms_doctor') or None."""
-    if not is_logged_in():
+    if get_role() is None:
         return None
     return st.session_state.get(SESSION_USERNAME)
 
@@ -70,7 +69,7 @@ def can_write() -> bool:
 
 
 def login(username: str, password: str) -> tuple[bool, str | None]:
-    """Attempt login via medisentinel.db.connect.
+    """Authenticate through the staff connection or patient portal broker.
 
     Returns:
         (True, None) on success.
@@ -81,34 +80,48 @@ def login(username: str, password: str) -> tuple[bool, str | None]:
     # Close any existing active connection
     logout(rerun=False)
 
-    clean_user = username.strip() if username else ""
+    clean_user = username.strip().lower() if username else ""
     if not clean_user or not password:
         return False, "Please enter both username and password."
 
-    if clean_user not in db.ROLES:
+    if len(clean_user) > 64 or len(password) > 256:
+        return False, "Invalid username or password"
+    client = getattr(st.context, "ip_address", None)
+    staff_role = db.ROLES.get(clean_user)
+    attempt_key = clean_user if staff_role else "patient"
+    if not allow_attempt(attempt_key, client):
         return False, "Invalid username or password"
 
     try:
-        conn = db.connect(clean_user, password)
-        role = db.role_of(conn)
-        st.session_state[SESSION_CONN] = conn
-        st.session_state[SESSION_ROLE] = role
+        if staff_role:
+            st.session_state[SESSION_CONN] = db.connect(clean_user, password)
+            st.session_state[SESSION_ROLE] = staff_role
+        else:
+            token = portal.authenticate(clean_user, password)
+            if token is None:
+                return False, "Invalid username or password"
+            st.session_state[PATIENT_TOKEN] = token
         st.session_state[SESSION_USERNAME] = clean_user
+        clear_client_attempts(attempt_key, client)
         return True, None
-    except psycopg.OperationalError:
+    except (psycopg.Error, RuntimeError):
         return False, "Invalid username or password"
-    except Exception:
-        return False, "Database connection failed. Please ensure PostgreSQL is running."
 
 
 def logout(rerun: bool = True) -> None:
-    """Close the active database connection and reset the session state."""
+    """Close the staff connection or revoke the patient token, then clear session state."""
     init_session()
     conn = st.session_state.get(SESSION_CONN)
     if conn is not None and not getattr(conn, "closed", False):
         try:
             conn.close()
         except Exception:
+            pass
+    token = patient_token()
+    if token:
+        try:
+            portal.logout(token)
+        except (psycopg.Error, RuntimeError):
             pass
     st.session_state.clear()
     init_session()
@@ -117,14 +130,12 @@ def logout(rerun: bool = True) -> None:
 
 
 def require_login():
-    """Guard function: stops page execution with an alert if the user is not authenticated.
-
-    Returns the active database connection when logged in.
-    """
-    if not is_logged_in():
+    """Require an active staff connection for clinical workspace pages."""
+    conn = get_connection()
+    if conn is None:
         st.warning("You must be signed in to view this page.", icon=":material/lock:")
         st.stop()
-    return st.session_state[SESSION_CONN]
+    return conn
 
 
 def require_role(*roles: str):
@@ -153,21 +164,30 @@ def page_context(page):
 
 def render_sidebar_status() -> None:
     """Show the current role and sign-out action."""
-    if not is_logged_in():
-        return
     role = get_role()
+    if role is None:
+        return
     user = get_username()
-    label = ui.ROLE_LABEL.get(role, "Workspace user")
-    initials = {"doctor": "DR", "pharmacist": "PH", "admin": "AD"}.get(role, "MS")
+    title = ui.ROLE_LABEL[role]
+    access = {"pharmacist": "Read-only", "patient": "Personal records"}.get(role, "Read & write")
     with st.sidebar:
         st.html(
-            f'<div class="ms-account"><span class="ms-avatar" aria-hidden="true">{initials}</span>'
-            f'<div><b>{label}</b><small>{escape(user or "")}</small></div></div>'
+            f'<div class="ms-account"><div class="ms-avatar">{escape(title[:2].upper())}</div>'
+            f'<div><div class="ms-account-name">{escape(title)}</div>'
+            f'<div class="ms-account-meta">{escape(user or "")} · {access}</div></div></div>'
         )
-        if st.button("Log out", key="sidebar_logout_button", icon=":material/logout:", width="stretch"):
-            logout()
-        mongo = "Connected" if _mongo_reachable() else "Unavailable"
-        st.caption(f"PostgreSQL connected · MongoDB {mongo.lower()}")
+        st.button("Sign out", key="sidebar_logout_button", icon=":material/logout:", width="stretch",
+                  on_click=logout, kwargs={"rerun": False})
+        if role != "patient":
+            services = (("PostgreSQL", get_connection() is not None), ("MongoDB", _mongo_reachable()))
+            status = "".join(
+                f'<div class="ms-status-row"><span class="ms-status-dot" style="background:{"#4FAE8A" if ok else "#D46A6A"}">'
+                f'</span>{name}<span class="ms-status-val">{"Connected" if ok else "Offline"}</span></div>'
+                for name, ok in services
+            )
+            st.html(f'<div class="ms-status"><div class="ms-status-title">System status</div>{status}'
+                    '<div class="ms-status-note">Every prescription is checked by the database trigger; '
+                    'permissions are enforced by PostgreSQL.</div></div>')
 
 
 @st.cache_data(ttl=30, show_spinner=False)

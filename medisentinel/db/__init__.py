@@ -31,7 +31,8 @@ def connect(username, password):
     in conn.transaction(), which commits them together or rolls all of them back.
     """
     return psycopg.connect(host=config.PG_HOST, port=config.PG_PORT, dbname=config.PG_DB,
-                           user=username, password=password, row_factory=dict_row, autocommit=True)
+                           user=username, password=password, row_factory=dict_row, autocommit=True,
+                           connect_timeout=5)
 
 
 def connect_as(role):
@@ -162,9 +163,10 @@ def dashboard_counts(conn):
         "       (SELECT count(*) FROM Doctor)       AS doctors, "
         "       (SELECT count(*) FROM Medication)   AS medications, "
         "       (SELECT count(*) FROM Prescription) AS prescriptions, "
-        "       count(*) FILTER (WHERE NOT overridden)                      AS active_alerts, "
-        "       count(*) FILTER (WHERE NOT overridden AND severity = 'MAJOR') AS major_alerts, "
-        "       count(*) FILTER (WHERE NOT overridden AND risk_score >= 0.66) AS high_risk_alerts, "
+        "       (SELECT count(*) FROM v_active_alerts) AS active_alerts, "
+        "       (SELECT count(*) FROM v_active_alerts WHERE severity = 'MAJOR') AS major_alerts, "
+        "       (SELECT count(*) FROM v_active_alerts v JOIN Alert_Log a USING (alert_id) "
+        "        WHERE a.risk_score >= 0.66) AS high_risk_alerts, "
         "       count(*) FILTER (WHERE overridden)                          AS overridden_alerts "
         "FROM Alert_Log").fetchone()
 
@@ -344,7 +346,7 @@ def top_alert_medicines(conn, limit=6):
     return conn.execute(
         "SELECT m.name AS medication, count(*) AS alerts, "
         "       count(*) FILTER (WHERE a.severity = 'MAJOR') AS major "
-        "FROM Alert_Log a JOIN Prescription_Item pi ON pi.item_id = a.item_id "
+        "FROM v_active_alerts v JOIN Alert_Log a USING (alert_id) JOIN Prescription_Item pi ON pi.item_id = a.item_id "
         "JOIN Medication m ON m.med_id = pi.med_id "
-        "WHERE NOT a.overridden GROUP BY m.name ORDER BY alerts DESC, major DESC, m.name LIMIT %s",
+        "GROUP BY m.name ORDER BY alerts DESC, major DESC, m.name LIMIT %s",
         (limit,)).fetchall()

@@ -2,13 +2,17 @@
 from datetime import date
 from functools import lru_cache
 from math import isfinite
+import os
+from pathlib import Path
 
 import joblib
+import numpy as np
 
 from medisentinel.db import ACTIVE_MEDICATION_SQL
 from ml.features import FEATURE_NAMES, ROOT, medication_features, safety_data
 
 MODEL_PATH = ROOT / "model_risk_v1.joblib"
+CALIBRATED_PATH = ROOT / "model_risk_calibrated.joblib"
 
 
 @lru_cache(maxsize=1)
@@ -19,10 +23,30 @@ def load_model(path, modified_ns):
     return artifact["model"]
 
 
-def predict_risk(features):
+@lru_cache(maxsize=2)
+def calibrated_artifact(path, modified_ns):
+    artifact = joblib.load(path)
+    if (tuple(artifact["feature_names"]) != FEATURE_NAMES or
+            not {"model", "calibrator", "model_version", "input_indices"} <= artifact.keys()):
+        raise ValueError("The calibrated model is incompatible with alert scoring.")
+    return artifact
+
+
+def portable_model():
+    path = Path(os.getenv("MS_CALIBRATED_MODEL", str(CALIBRATED_PATH)))
+    return calibrated_artifact(path, path.stat().st_mtime_ns) if path.is_file() else None
+
+
+def predict_risk(features, artifact=None):
     """Return the saved model's probability for the serious report class."""
-    model = load_model(MODEL_PATH, MODEL_PATH.stat().st_mtime_ns)
-    probability = float(model.predict_proba([features])[0, 1])
+    artifact = portable_model() if artifact is None else artifact
+    if artifact:
+        vector = [features[index] for index in artifact["input_indices"]]
+        p = np.clip(artifact["model"].predict_proba([vector])[0, 1], 1e-6, 1-1e-6)
+        probability = float(artifact["calibrator"].predict_proba([[np.log(p/(1-p))]])[0, 1])
+    else:
+        model = load_model(MODEL_PATH, MODEL_PATH.stat().st_mtime_ns)
+        probability = float(model.predict_proba([features])[0, 1])
     if not isfinite(probability) or not 0 <= probability <= 1:
         raise ValueError("The model returned an invalid probability.")
     return probability

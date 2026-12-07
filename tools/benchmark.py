@@ -57,7 +57,7 @@ def measure(cur, sql, params):
     return statistics.median(times), nodes
 
 
-def bulk_load(cur):
+def bulk_load(cur, *, prescriptions=PRESCRIPTIONS, seed_alerts=True):
     cur.execute("ALTER TABLE Prescription_Item DISABLE TRIGGER trg_medication_safety")
     cur.execute("""INSERT INTO Patient(full_name, date_of_birth, gender, renal_function, hepatic_function)
                    SELECT 'Benchmark patient ' || g, DATE '1940-01-01' + (g * 7 %% 25000),
@@ -69,16 +69,17 @@ def bulk_load(cur):
     cur.execute("""INSERT INTO Prescription(patient_id, doctor_id)
                    SELECT %s + (g %% %s), d.ids[1 + g %% cardinality(d.ids)]
                    FROM generate_series(1, %s) g, (SELECT array_agg(doctor_id) AS ids FROM Doctor) d""",
-                (first, PATIENTS, PRESCRIPTIONS))
+                (first, PATIENTS, prescriptions))
     cur.execute("""INSERT INTO Prescription_Item(prescription_id, med_id, dose, frequency)
                    SELECT p.prescription_id, m.ids[1 + ((p.prescription_id * 7 + k * 13) %% cardinality(m.ids))],
                           '10 mg', 'once daily'
                    FROM Prescription p, generate_series(0, %s) k, (SELECT array_agg(med_id) AS ids FROM Medication) m
                    WHERE p.patient_id >= %s
                    ON CONFLICT (prescription_id, med_id) DO NOTHING""", (ITEMS_PER_RX - 1, first))
-    cur.execute("""INSERT INTO Alert_Log(item_id, alert_type, severity, message)
-                   SELECT item_id, 'INTERACTION', 'MODERATE', 'benchmark'
-                   FROM Prescription_Item WHERE item_id % 10 = 0""")
+    if seed_alerts:
+        cur.execute("""INSERT INTO Alert_Log(item_id, alert_type, severity, message)
+                       SELECT item_id, 'INTERACTION', 'MODERATE', 'benchmark'
+                       FROM Prescription_Item WHERE item_id % 10 = 0""")
     cur.execute("ALTER TABLE Prescription_Item ENABLE TRIGGER trg_medication_safety")
     cur.execute("ANALYZE Patient, Prescription, Prescription_Item, Interaction, Alert_Log")
     cur.execute("""SELECT (SELECT count(*) FROM Patient) AS patients, (SELECT count(*) FROM Prescription) AS rx,

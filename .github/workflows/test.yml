@@ -1,0 +1,46 @@
+name: PostgreSQL regression tests
+on: [push, pull_request]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: medisentinel
+          POSTGRES_PASSWORD: ci-owner-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d medisentinel"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      PG_HOST: 127.0.0.1
+      PG_DB: medisentinel
+      MS_DOCTOR_PASSWORD: ci-doctor-test-only
+      MS_PHARMACIST_PASSWORD: ci-pharmacist-test-only
+      MS_ADMIN_PASSWORD: ci-admin-test-only
+      MS_PATIENT_PORTAL_PASSWORD: ci-portal-service-test-only
+      MS_PORTAL_AUTH_PASSWORD: ci-portal-broker-test-only
+      MS_PORTAL_DEMO_PASSWORD: ci-synthetic-first-login-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt -e .
+      - run: python -m spacy download en_core_web_sm
+      - name: Initialize PostgreSQL and apply migrations twice
+        env:
+          PGPASSWORD: ci-owner-test-only
+        run: |
+          psql -X -v ON_ERROR_STOP=1 -U postgres -f sql/schema.sql -f sql/seed_demo.sql
+          psql -X -v ON_ERROR_STOP=1 -U postgres -f sql/roles.sql -v doctor_pw="$MS_DOCTOR_PASSWORD" -v pharmacist_pw="$MS_PHARMACIST_PASSWORD" -v admin_pw="$MS_ADMIN_PASSWORD"
+          python -m tools.migrate --seed-portal-demo
+          python -m tools.migrate
+      - run: python tools/run_demo.py
+      - run: python -m pytest -q
+        env:
+          PGPASSWORD: ci-owner-test-only

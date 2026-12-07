@@ -1,0 +1,21 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "MediSentinel: Streamlit",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "module": "streamlit",
+            "args": [
+                "run",
+                "app/Home.py",
+                "--server.address", "127.0.0.1",
+                "--server.port", "8501",
+                "--server.headless", "true"
+            ],
+            "cwd": "${workspaceFolder}",
+            "console": "internalConsole"
+        }
+    ]
+}

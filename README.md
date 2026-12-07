@@ -85,7 +85,7 @@ Run these in order after the Phase 1 data is loaded (each step can be re-run saf
 
 ```bash
 python -m nlp.extract_rules              # FDA label text → nlp/output/rules.jsonl
-python -m analytics.bridge               # rules → Interaction / Contraindication (with source_label_id)
+python -m analytics.bridge               # stage candidates for review
 python ingestion/load_indian_brands.py   # Indian brands (Dolo 650, Ecosprin …) + their generic's rules
 python -m analytics.signal_mining        # FAERS reports → PRR / ROR signals in Adverse_Signal
 python -m ml.score_alerts                # model risk score on every alert (Alert_Log.risk_score)
@@ -93,7 +93,7 @@ python -m nlp.evaluate --reviewed        # precision / recall / F1 against nlp/g
 python tools/benchmark.py                # index and trigger benchmarks → reports/benchmark_results.md
 ```
 
-To train the risk model again: `python -m ml.build_dataset` then `python -m ml.train_risk_model`.
+To train the calibrated risk model again, run `python -m ml.train_risk_model` after ingesting dated FAERS records.
 
 ## Run the app
 
@@ -164,3 +164,30 @@ Phase 2: spaCy/scispaCy (NLP), scikit-learn (ML)
 | | Rishi Agarwal | Person A – repo lead, database & integration |
 | | Sambhav | Person B – data & NoSQL |
 | | Priyanshi Gupta | Person C – application & AI |
+
+## Database extensions and the patient portal
+
+After installing the dependencies and bootstrapping the staff database, fill in `.env` using `.env.example`. Run `python -m tools.migrate` as the database owner. It prompts for the database owner password if `PGPASSWORD` has not been supplied. Use SCRAM service passwords, keep them distinct and place them in a secret store for deployments.
+
+- Run `python -m tools.migrate --portal-roles` to provision the two portal service roles.
+- On a database containing the three synthetic seed patients, run `python -m tools.migrate --seed-portal-demo` after setting `MS_PORTAL_DEMO_PASSWORD`. This creates `demo_ravi`, `demo_sara` and `demo_john`. Initial sign-in requires changing the password.
+- Staff and patient app → `python -m streamlit run app/Home.py --server.port 8501`. All users sign in on the same screen. Staff roles use their assigned PostgreSQL logins. Patient accounts enter the patient workspace through the patient authentication service. Reserve the three staff usernames for staff accounts.
+- PostgreSQL verification → `python -m pytest -q`. SQLite demo without a server → `python tools/run_demo.py`.
+
+For FDA surveillance, choose a separate MongoDB database and checkpoint if you want to retain an earlier import.
+
+```shell
+python -m ingestion.load_openfda --reports 500000 --labels all
+python -m ingestion.load_medications
+python -m analytics.signal_mining
+python -m nlp.extract_rules
+python -m analytics.bridge
+python -m analytics.bridge --review 1 APPROVED
+python -m analytics.bridge --promote-approved
+python -m ml.train_risk_model --sample 20000
+python -m ml.score_alerts
+```
+
+Review candidates through `ms_ext.rule_review` before approving a specific ID. The example ID in the review command is illustrative. Use the same database, archive directory and checkpoint to resume an interrupted bulk import. `OPENFDA_API_KEY` is optional for bulk mode. Set `MS_SCI_MODEL` to an installed spaCy-compatible biomedical model to enable scientific NER in the extractor. A dependency/regex extraction path is available without this model.
+
+The database keys, portal data flow, clinician binding and operational limits are in [Database extensions](docs/dbms-expansion.md). See the local [performance report](docs/performance.md) and [model card](ml/model_card.md).

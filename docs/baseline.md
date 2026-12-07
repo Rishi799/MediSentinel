@@ -1,0 +1,8 @@
+# MediSentinel baseline notes
+
+- PostgreSQL has eleven core relations. Patient, Doctor and Medication own identities. Prescription and Prescription_Item record orders. Interaction and Contraindication are the rule tables. Patient_Condition and Allergy hold clinical context. Alert_Log and Adverse_Signal hold findings.
+- The medication safety trigger runs after a line is inserted. It checks interacting medicines, contraindications and medication-linked allergies. The Python write path takes a transaction advisory lock on the patient. Migration 001 adds the same lock at the database boundary, treatment-date overlap checks, rule snapshots and override metadata.
+- PostgreSQL authenticates staff. The pharmacist reads. The doctor inserts clinical records and writes only the override flag and reason on alerts. Admin maintains reference and clinical data and writes model scores. The local owner account is separate.
+- Streamlit Home is the sign-in and navigation entry point. The pages are Dashboard, Patients, Prescriptions, Safety alerts, Drug safety data and Analytics. Shared presentation lives in app/ui.py and app/assets/workspace.css.
+- MongoDB holds label and adverse report documents. The existing ingest defaults are 1,000 labels and 5,000 reports with capped API offsets. The saved random forest uses six regimen-compatible features. The recorded training sample has 3,590 reports.
+- Before changes, the staff server replied to its health check and the standalone SQLite demo produced one interaction, two contraindication and one allergy alert. The control prescription produced no alert.

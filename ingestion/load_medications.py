@@ -1,109 +1,103 @@
-"""Load medication master data from MongoDB openFDA labels into PostgreSQL."""
+import argparse
+from collections import defaultdict
 
 from pymongo import MongoClient
+
 from medisentinel import config, db
 
 
 def label_to_medication(label: dict) -> dict | None:
-    """Pure mapping function: converts an openFDA label dict into a Medication dict.
-
-    Returns None if there is no generic name.
-    Does not interact with any database.
-    """
-    if not isinstance(label, dict):
+    """Map one openFDA label to its harmonized primary medication concept."""
+    if not isinstance(label, dict) or not isinstance(label.get("openfda"), dict):
         return None
-
-    openfda = label.get("openfda")
-    if not isinstance(openfda, dict):
-        return None
-
+    openfda = label["openfda"]
     generic_names = openfda.get("generic_name")
     if not generic_names or not generic_names[0] or not str(generic_names[0]).strip():
         return None
-
     raw_generic = str(generic_names[0]).strip()
-    generic_name = raw_generic.lower()[:150]
-
-    brand_names = openfda.get("brand_name")
-    if brand_names and brand_names[0] and str(brand_names[0]).strip():
-        raw_name = str(brand_names[0]).strip()
-    else:
-        raw_name = raw_generic
-    name = raw_name.title()[:150]
-
-    rxcuis = openfda.get("rxcui")
+    brands = openfda.get("brand_name") or []
+    raw_name = str(brands[0]).strip() if brands and brands[0] else raw_generic
+    rxcuis = openfda.get("rxcui") or []
     rxcui = str(rxcuis[0]).strip()[:20] if rxcuis and rxcuis[0] else None
-
-    pharm_classes = openfda.get("pharm_class_epc")
-    drug_class = None
-    if pharm_classes and pharm_classes[0]:
-        cls_str = str(pharm_classes[0]).strip()
-        if cls_str.endswith(" [EPC]"):
-            cls_str = cls_str[:-6].strip()
-        drug_class = cls_str[:100] if cls_str else None
-
-    return {
-        "name": name,
-        "generic_name": generic_name,
-        "rxcui": rxcui,
-        "drug_class": drug_class,
-    }
+    classes = openfda.get("pharm_class_epc") or []
+    drug_class = str(classes[0]).strip().removesuffix(" [EPC]")[:100] if classes and classes[0] else None
+    return {"name": (raw_name or raw_generic).title()[:150], "generic_name": raw_generic.lower()[:150],
+            "rxcui": rxcui, "drug_class": drug_class}
 
 
-def load_medications():
-    """Read all labels from MongoDB, convert them, and insert into PostgreSQL."""
-    client = MongoClient(config.MONGO_URI)
-    mongo_db = client[config.MONGO_DB]
-    labels_col = mongo_db["medication_labels"]
+def normalize(value):
+    return " ".join(str(value or "").lower().split())
 
-    conn = db.connect_as("ms_admin")
 
-    with conn.cursor() as cur:
-        # Fetch existing generic names (lower case) to avoid duplicating demo meds
-        cur.execute("SELECT LOWER(generic_name) AS gname FROM medication;")
-        existing_generics = {row["gname"] for row in cur.fetchall() if row.get("gname")}
+def catalogue(labels):
+    by_concept, unmapped, aliases = {}, {}, defaultdict(set)
+    for label in labels:
+        med = label_to_medication(label)
+        if med is None:
+            continue
+        concept = med["rxcui"]
+        if concept:
+            by_concept.setdefault(concept, med)
+        else:
+            unmapped.setdefault(med["generic_name"], med)
+        for name in [med["name"], med["generic_name"], *(label["openfda"].get("brand_name") or [])]:
+            if normalized := normalize(name):
+                if concept:
+                    aliases[normalized].add(concept)
+                else:
+                    aliases[normalized]
+    return by_concept, unmapped, aliases
 
-        labels_read = 0
-        inserted = 0
-        skipped = 0
 
-        for label in labels_col.find():
-            labels_read += 1
-            med = label_to_medication(label)
-            if not med:
-                skipped += 1
-                continue
-
-            # Skip if generic_name already exists in Medication table (case-insensitive)
-            if med["generic_name"].lower() in existing_generics:
-                skipped += 1
-                continue
-
-            # Insert with ON CONFLICT (rxcui) DO NOTHING
-            cur.execute(
-                """
-                INSERT INTO medication (name, generic_name, rxcui, drug_class)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (rxcui) DO NOTHING
-                RETURNING med_id;
-                """,
-                (med["name"], med["generic_name"], med["rxcui"], med["drug_class"])
-            )
-            res = cur.fetchone()
-            if res:
-                inserted += 1
-                existing_generics.add(med["generic_name"].lower())
-            else:
-                skipped += 1
-
-    conn.close()
-    client.close()
-
-    print("\n--- Medication Loader Summary ---")
-    print(f"Labels read from MongoDB: {labels_read}")
-    print(f"Medications inserted:    {inserted}")
-    print(f"Labels skipped:          {skipped}")
+def load_medications(limit=0):
+    with MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=5000) as client:
+        labels = client[config.MONGO_DB].medication_labels
+        with labels.find({}, {"openfda": 1}, batch_size=2000).sort("_id").limit(limit) as cursor:
+            mapped, unmapped, aliases = catalogue(cursor)
+    with db.connect_as("ms_admin") as conn, conn.transaction():
+        conn.execute("""CREATE TEMP TABLE catalogue_load (
+            rxcui varchar(20),name varchar(150),generic_name varchar(150),drug_class varchar(100)
+        ) ON COMMIT DROP""")
+        with conn.cursor() as cur, cur.copy("COPY catalogue_load FROM STDIN") as copy:
+            for rows in (mapped.values(), unmapped.values()):
+                for row in rows:
+                    copy.write_row(tuple(row[key] for key in ("rxcui","name","generic_name","drug_class")))
+        matched = conn.execute("""
+            INSERT INTO Medication(rxcui,name,generic_name,drug_class)
+            SELECT * FROM catalogue_load WHERE rxcui IS NOT NULL
+            ON CONFLICT (rxcui) DO UPDATE SET
+                generic_name=coalesce(Medication.generic_name,excluded.generic_name),
+                drug_class=coalesce(Medication.drug_class,excluded.drug_class)
+            WHERE (Medication.generic_name IS NULL AND excluded.generic_name IS NOT NULL) OR
+                  (Medication.drug_class IS NULL AND excluded.drug_class IS NOT NULL)
+        """).rowcount
+        other = conn.execute("""
+            INSERT INTO Medication(rxcui,name,generic_name,drug_class)
+            SELECT * FROM catalogue_load c WHERE rxcui IS NULL AND NOT EXISTS (
+                SELECT FROM Medication m WHERE lower(m.generic_name)=lower(c.generic_name))
+        """).rowcount
+        cache = conn.execute("SELECT to_regclass('ms_ext.rxnorm_name') IS NOT NULL AS present").fetchone()
+        if cache["present"]:
+            conn.execute("CREATE TEMP TABLE name_load (name text,rxcui varchar(20),source text) ON COMMIT DROP")
+            with conn.cursor() as cur, cur.copy("COPY name_load FROM STDIN") as copy:
+                for name, concepts in aliases.items():
+                    concept = next(iter(concepts)) if len(concepts) == 1 else None
+                    copy.write_row((name, concept, "openFDA" if concept else "unmapped"))
+            conn.execute("""
+                INSERT INTO ms_ext.rxnorm_name(normalized_name,rxcui,source)
+                SELECT * FROM name_load
+                ON CONFLICT (normalized_name) DO UPDATE SET rxcui=excluded.rxcui,
+                     source=excluded.source,checked_at=now()
+                WHERE ms_ext.rxnorm_name.source <> 'RxNav'
+            """)
+        print(f"Official RxCUIs found: {len(mapped):,} | new or enriched concepts: {matched:,} | "
+              f"unmapped medicines added: {other:,} | cached label aliases: {len(aliases) if cache['present'] else 0:,}")
 
 
 if __name__ == "__main__":
-    load_medications()
+    parser = argparse.ArgumentParser(description="Refresh the medication catalogue from harmonized openFDA labels.")
+    parser.add_argument("--limit", type=int, default=0, help="Maximum labels for a test run. Zero uses all labels.")
+    args = parser.parse_args()
+    if args.limit < 0:
+        parser.error("Limit cannot be negative.")
+    load_medications(args.limit)
