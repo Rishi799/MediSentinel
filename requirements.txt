@@ -12,7 +12,7 @@ pytest>=8.3
 
 # Phase 2
 spacy>=3.8
-scikit-learn>=1.6
+scikit-learn~=1.9.1      # same version line as the saved models in ml/*.joblib
 joblib>=1.4
 matplotlib>=3.9
 ijson>=3.3

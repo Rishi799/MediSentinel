@@ -18,6 +18,9 @@ jobs:
     env:
       PG_HOST: 127.0.0.1
       PG_DB: medisentinel
+      # psql reads these names (PG_HOST and PG_DB are only for the Python code)
+      PGHOST: 127.0.0.1
+      PGDATABASE: medisentinel
       MS_DOCTOR_PASSWORD: ci-doctor-test-only
       MS_PHARMACIST_PASSWORD: ci-pharmacist-test-only
       MS_ADMIN_PASSWORD: ci-admin-test-only
