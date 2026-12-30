@@ -82,7 +82,7 @@ def login_page():
         with st.container(key="login_card"):
             st.markdown(f'<div class="ms-signin-badge">{ui.icon("lock", 14)}Secured by PostgreSQL roles</div>'
                         '<h2 class="ms-signin-title">Welcome back</h2>'
-                        '<p class="ms-signin-sub">Staff sign in with their role login, patients with pt_ and their patient number.</p>',
+                        '<p class="ms-signin-sub">Staff use their assigned login. Patients use a pt_ account or an issued portal username.</p>',
                         unsafe_allow_html=True)
             if st.session_state.pop("patient_password_changed", False):
                 st.success("Password updated. Sign in with your new password.")
@@ -116,20 +116,18 @@ elif role == "patient":
                                      icon=":material/favorite:")])
 else:
     pages = APP_DIR / "pages"
-    nav = st.navigation({
-        "Overview": [
-            st.Page(pages / "0_Dashboard.py", title="Dashboard", icon=":material/space_dashboard:", default=True),
-        ],
-        "Clinical": [
-            st.Page(pages / "1_Patients.py", title="Patients", icon=":material/group:"),
-            st.Page(pages / "2_Prescriptions.py", title="Prescriptions", icon=":material/prescriptions:"),
-            st.Page(pages / "3_Alerts.py", title="Safety alerts", icon=":material/notifications:"),
-        ],
-        "Surveillance": [
-            st.Page(pages / "4_Drug_Safety.py", title="Drug safety data", icon=":material/monitoring:"),
-            st.Page(pages / "5_Analytics.py", title="Analytics", icon=":material/insights:"),
-        ],
-    })
+    dashboard = st.Page(pages / "0_Dashboard.py", title="Dashboard", icon=":material/space_dashboard:", default=True)
+    patients = st.Page(pages / "1_Patients.py", title="Patients", icon=":material/group:")
+    prescriptions = st.Page(pages / "2_Prescriptions.py", title="Prescriptions", icon=":material/prescriptions:")
+    alerts = st.Page(pages / "3_Alerts.py", title="Safety alerts", icon=":material/notifications:")
+    safety_data = st.Page(pages / "4_Drug_Safety.py", title="Drug safety data", icon=":material/monitoring:")
+    analytics = st.Page(pages / "5_Analytics.py", title="Analytics", icon=":material/insights:")
+    menus = {
+        "doctor": {"Workspace": [dashboard, patients, prescriptions, alerts], "Reference": [safety_data]},
+        "pharmacist": {"Workspace": [dashboard, patients, prescriptions, alerts]},
+        "admin": {"Workspace": [dashboard, patients, prescriptions], "Review": [alerts, analytics, safety_data]},
+    }
+    nav = st.navigation(menus[role])
 
 session.render_sidebar_status()
 nav.run()

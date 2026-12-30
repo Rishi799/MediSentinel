@@ -58,7 +58,7 @@ def risk_distribution(conn):
 def signal_map(conn):
     return conn.execute("""
         SELECT m.name AS medicine, s.reaction_term AS reaction, s.report_count AS reports,
-               s.prr::float AS prr,
+               s.prr::float AS prr, s.evans_flag,
                CASE WHEN s.prr > %s THEN 'Above 2' ELSE '2 or below' END AS band
         FROM Adverse_Signal s JOIN Medication m USING (med_id)
         WHERE s.prr IS NOT NULL AND s.report_count IS NOT NULL
@@ -95,7 +95,7 @@ def top_signals(conn, limit=8):
         SELECT m.name AS medicine, s.reaction_term AS reaction, s.report_count AS reports,
                s.prr::float AS prr, s.ror::float AS ror
         FROM Adverse_Signal s JOIN Medication m USING (med_id)
-        WHERE s.report_count >= 3 AND s.prr IS NOT NULL
+        WHERE s.evans_flag IS TRUE
         ORDER BY s.prr DESC, s.report_count DESC LIMIT %s
     """, (limit,)).fetchall()
 

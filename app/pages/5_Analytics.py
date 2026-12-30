@@ -7,8 +7,8 @@ import streamlit as st
 from app import analytics_queries as queries
 from app import session, ui
 
-conn = session.require_login()
-ui.page_header("Analytics", "Rules learned from FDA labels, model risk scores, adverse-event signals and "
+conn = session.require_role("admin")
+ui.page_header("Analytics", "FDA-sourced rules, model scores, adverse-event PRR flags and "
                             "override behaviour.", eyebrow="Surveillance")
 
 SEVERITIES = ["MAJOR", "MODERATE", "MINOR"]
@@ -32,18 +32,18 @@ risk = queries.risk_summary(conn)
 signals = queries.signal_map(conn)
 learned_total = sum(r["learned"] for r in rule_rows.values())
 curated_total = sum(r["total"] - r["learned"] for r in rule_rows.values())
-strong_signals = sum(1 for s in signals if s["prr"] >= 2)
+strong_signals = sum(1 for s in signals if s["evans_flag"] is True)
 override_rate = totals["overridden"] / totals["total"] if totals["total"] else 0
 
 k1, k2, k3, k4, k5 = st.columns(5)
 with k1:
-    ui.kpi("Learned rules", learned_total,
+    ui.kpi("FDA-sourced rules", learned_total,
            f"{rule_rows['Interaction']['learned']:,} inter. · {rule_rows['Contraindication']['learned']:,} contra.",
            "file", "brand")
 with k2:
     ui.kpi("Curated rules", curated_total, "Hand-written rules", "shield")
 with k3:
-    ui.kpi("Safety signals", strong_signals, "PRR ≥ 2 (FAERS)", "activity")
+    ui.kpi("Statistical signals", strong_signals, "Evans criteria (FAERS)", "activity")
 with k4:
     mean = f"mean {risk['mean_score']:.0%}" if risk and risk["mean_score"] is not None else "not scored yet"
     ui.kpi("Scored alerts", totals["scored"], f"of {totals['total']:,} · {mean}", "alert", "danger")
@@ -57,8 +57,8 @@ left, right = st.columns([1.2, 1], gap="medium")
 # ---------------- rules learned ----------------
 with left:
     with st.container(border=True, key="card_1"):
-        ui.card_title("Rules learned from FDA labels", "Extracted from openFDA label text and loaded by the rule "
-                                                       "bridge, by severity.")
+        ui.card_title("FDA-sourced rules", "Rules with a source label ID, grouped by severity. "
+                                           "Source ID alone does not prove human review.")
         learned = pd.DataFrame(queries.learned_by_severity(conn))
         learned = learned[(learned["rules"] > 0) & learned["severity"].isin(SEVERITIES)] if len(learned) else learned
         if learned.empty:
@@ -86,6 +86,7 @@ with right:
         high = risk["high_risk"] if risk else 0
         ui.card_title("Model risk scores", f"{totals['scored']:,} alerts scored · {high:,} active alerts at high "
                                            "risk (≥ 66%).")
+        st.caption("Experimental FAERS report-seriousness estimates, not validated patient-level risk.")
         dist = pd.DataFrame(queries.risk_distribution(conn))
         if dist.empty:
             ui.empty_state("activity", "No scores yet", "Run python -m ml.score_alerts.")
@@ -117,14 +118,15 @@ with left:
             ui.empty_state("activity", "No signals yet", "Run python -m analytics.signal_mining.")
         else:
             frame = pd.DataFrame(signals)
-            frame["Status"] = frame["prr"].map(lambda p: "Signal (PRR ≥ 2)" if p >= 2 else "Below threshold")
+            frame["Status"] = frame["evans_flag"].map(
+                lambda flag: "Evans signal" if pd.notna(flag) and bool(flag) else "Other / not evaluated")
             points = alt.Chart(frame).mark_circle(opacity=0.75, stroke="#FFFFFF", strokeWidth=1).encode(
                 x=alt.X("reports:Q", title="Reports with the pair (log scale)", scale=alt.Scale(type="log", nice=False),
                         axis=alt.Axis(values=[1, 3, 10, 30, 100, 300, 1000], format="~s")),
                 y=alt.Y("prr:Q", title="PRR (log scale)", scale=alt.Scale(type="log"),
                         axis=alt.Axis(values=[1, 2, 10, 100, 1000, 10000], format="~s", minExtent=34)),
                 size=alt.Size("reports:Q", legend=None, scale=alt.Scale(range=[40, 280])),
-                color=alt.Color("Status:N", scale=alt.Scale(domain=["Signal (PRR ≥ 2)", "Below threshold"],
+                color=alt.Color("Status:N", scale=alt.Scale(domain=["Evans signal", "Other / not evaluated"],
                                                             range=[ui.BRAND, "#B7C2CE"])),
                 tooltip=[alt.Tooltip("medicine:N", title="Medicine"), alt.Tooltip("reaction:N", title="Reaction"),
                          alt.Tooltip("reports:Q", title="Reports"), alt.Tooltip("prr:Q", title="PRR", format=".2f")],
@@ -134,7 +136,7 @@ with left:
             st.altair_chart(styled(points + threshold, 470), width="stretch", theme=None)
 with right:
     with st.container(border=True, key="card_4"):
-        ui.card_title("Strongest signals", "At least 3 reports, ranked by proportional reporting ratio.")
+        ui.card_title("Strongest signals", "Evans-positive pairs, ranked by proportional reporting ratio.")
         top = queries.top_signals(conn, limit=7)
         if not top:
             ui.empty_state("activity", "No signals yet", "Run python -m analytics.signal_mining.")

@@ -61,6 +61,9 @@ def show_profile(patient_id):
     ui.label("Allergies")
     ui.chips([f"{a['substance']} · {a['reaction']}" if a["reaction"] else a["substance"]
               for a in profile["allergies"]], warn=True, empty="No known allergies")
+    if any(a["med_id"] is None for a in profile["allergies"]):
+        st.warning("An allergy is recorded as free text and is not linked to a medicine. "
+                   "The automatic medicine-ID check cannot match it; review it manually.")
     ui.label("Active medicines")
     ui.chips([f"{m['name']} {m['dose'] or ''}".strip() for m in profile["active_medicines"]],
              empty="No active medicines")
@@ -156,7 +159,7 @@ if can_register:
                 st.markdown(
                     "- **Conditions** are matched against contraindication rules.\n"
                     "- **Allergies** raise a major alert whenever that medicine is prescribed.\n"
-                    "- **Kidney and liver function** are stored for dose-related checks.\n\n"
+                    "- **Kidney and liver function** can be used by configured dose rules.\n\n"
                     "Every field is validated here, and again by database constraints.")
 
         with form_col:
@@ -209,16 +212,18 @@ if can_register:
                     allergies = [(med_options[label], allergy_reactions.get(med_options[label], ""))
                                  for label in allergy_labels]
                     try:
-                        patient_id = db.add_patient(conn, full_name=full_name.strip(), dob=dob, gender=gender,
-                                                    renal=renal, hepatic=hepatic, conditions=tuple(conditions),
-                                                    allergies=tuple(allergies))
-                        login = db.set_patient_login(conn, patient_id, login_password) if login_password else None
-                        st.session_state["patient_saved"] = (patient_id, full_name.strip(), login)
-                        st.toast(f"{full_name.strip()} registered", icon=":material/check_circle:")
+                        with conn.transaction():
+                            patient_id = db.add_patient(conn, full_name=full_name.strip(), dob=dob, gender=gender,
+                                                        renal=renal, hepatic=hepatic, conditions=tuple(conditions),
+                                                        allergies=tuple(allergies))
+                            login = db.set_patient_login(conn, patient_id, login_password) if login_password else None
                     except pg_errors.InsufficientPrivilege:
                         st.error("Your role is not allowed to do this")
                     except Exception as e:
                         st.error(f"Failed to save patient: {e}")
+                    else:
+                        st.session_state["patient_saved"] = (patient_id, full_name.strip(), login)
+                        st.toast(f"{full_name.strip()} registered", icon=":material/check_circle:")
 
             saved = st.session_state.get("patient_saved")
             if saved:

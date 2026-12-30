@@ -46,7 +46,8 @@ SEVERITY_STYLE = {
     "MINOR":    {"color": "#7D9BC1", "bg": "#F2F6FB", "text": "#4C6A91", "border": "#D9E3F0", "label": "Minor"},
 }
 SUCCESS = {"color": "#4FAE8A", "bg": "#EFF8F4", "text": "#2F7A5E", "border": "#CDE9DD"}
-ALERT_TYPE_LABEL = {"INTERACTION": "Drug interaction", "CONTRA": "Contraindication", "ALLERGY": "Allergy"}
+ALERT_TYPE_LABEL = {"INTERACTION": "Drug interaction", "CONTRA": "Contraindication", "ALLERGY": "Allergy",
+                    "DOSE": "Dose limit", "DUPLICATE_THERAPY": "Duplicate therapy"}
 ROLE_LABEL = {"doctor": "Doctor", "pharmacist": "Pharmacist", "admin": "Administrator", "patient": "Patient"}
 
 # Line icons (Lucide, ISC licence), drawn with the current text colour.

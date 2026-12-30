@@ -9,7 +9,7 @@ from app import session, ui
 from ingestion import mongo_queries
 from medisentinel import db
 
-conn = session.require_login()
+conn = session.require_role("doctor", "admin")
 
 ui.page_header("Drug safety data", "openFDA drug labels and adverse-event reports stored in MongoDB: the "
                                    "evidence behind the safety rules.", eyebrow="Surveillance")
@@ -71,8 +71,8 @@ with k1:
 with k2:
     ui.kpi("Adverse-event reports", counts["reports"], "openFDA FAERS · MongoDB", "activity")
 with k3:
-    signal_total = conn.execute("SELECT count(*) AS n FROM Adverse_Signal WHERE prr >= 2").fetchone()["n"]
-    ui.kpi("Safety signals", signal_total, "PRR ≥ 2 · PostgreSQL", "alert")
+    signal_total = conn.execute("SELECT count(*) AS n FROM Adverse_Signal WHERE evans_flag IS TRUE").fetchone()["n"]
+    ui.kpi("Statistical signals", signal_total, "Reports ≥ 3 · PRR ≥ 2 · χ² ≥ 4", "alert")
 
 st.write("")
 c1, c2 = st.columns(2, gap="medium")
@@ -93,7 +93,7 @@ with c2:
 
 with st.container(border=True, key="card_3"):
     ui.card_title("Drug label lookup", "Search the FDA label text that Phase 2 turns into interaction rules.")
-    query = st.text_input("Search a drug", placeholder="e.g. warfarin, ibuprofen, metformin",
+    query = st.text_input("Search a drug", placeholder="e.g. ibuprofen, metformin, atorvastatin",
                           icon=":material/search:", label_visibility="collapsed")
     if query.strip():
         labels = label_search(query.strip())
@@ -121,16 +121,17 @@ with st.container(border=True, key="card_3"):
                     bar_chart(reported, "Reaction", height=200)
 
 with st.container(border=True, key="card_4"):
-    ui.card_title("Adverse-reaction signals", "A PRR above 2 with at least 3 reports is the usual threshold for "
-                                              "a signal.")
+    ui.card_title("Adverse-reaction signals", "Evans screening uses report count, PRR and chi-square. "
+                                              "Statistical signals still need clinical review.")
     if not signals:
         st.info("No signals computed yet.")
     else:
         rows = [{"medication": s["medication"], "reaction": s["reaction_term"].capitalize(),
                  "reports": f"{s['report_count']:,}", "prr": f"{s['prr']:.2f}", "ror": f"{s['ror']:.2f}",
                  "flag": ui.neutral_pill("Signal", "#A94444", "#FCF2F2", "#F2D6D6")
-                 if s["prr"] and s["prr"] >= 2 and (s["report_count"] or 0) >= 3
-                 else ui.neutral_pill("Below threshold")} for s in signals]
+                 if s["evans_flag"] is True else ui.neutral_pill(
+                     "Not evaluated" if s["evans_flag"] is None else "Below threshold")}
+                for s in signals]
         ui.table(rows, [("medication", "Medicine", "strong"), ("reaction", "Reaction", ""),
                         ("reports", "Reports", "num"), ("prr", "PRR", "num"), ("ror", "ROR", "num"),
                         ("flag", "Status", "html")])

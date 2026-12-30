@@ -188,7 +188,8 @@ def render_sidebar_status() -> None:
         return
     user = get_username()
     title = ui.ROLE_LABEL[role]
-    access = {"pharmacist": "Read-only", "patient": "Personal records"}.get(role, "Read & write")
+    access = {"pharmacist": "Clinical review", "patient": "Personal records",
+              "doctor": "Prescribe & review", "admin": "Administration"}.get(role, "")
     with st.sidebar:
         st.html(
             f'<div class="ms-account"><div class="ms-avatar">{escape(title[:2].upper())}</div>'

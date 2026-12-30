@@ -81,6 +81,8 @@ with tab_active:
                 if detail:
                     ui.label("Model risk score")
                     ui.risk_meter(detail["score"], explain=True)
+                    if detail["score"] is not None:
+                        st.caption("Experimental FAERS report-seriousness estimate; not a clinical probability.")
                     inputs = alert_inputs(conn, [alert["alert_id"]])
                     if inputs:
                         ui.label("What the model looked at")

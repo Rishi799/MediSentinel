@@ -1,147 +1,59 @@
-"""Dashboard: headline numbers, 14-day activity, alerts by type, medicines raising alerts, latest activity."""
-
-from datetime import date, datetime
-
-import altair as alt
-import pandas as pd
+"""Role-specific staff entry page. All data uses existing read-only queries."""
 import streamlit as st
-
 from app import session, ui
 from medisentinel import db
 
 conn = session.require_login()
 role = session.get_role()
-
 counts = db.dashboard_counts(conn)
-hour = datetime.now().hour
-greeting = "Good morning" if hour < 12 else "Good afternoon" if hour < 17 else "Good evening"
-ui.welcome(f"{greeting}, {ui.ROLE_LABEL.get(role, 'there')}",
-           f"{date.today():%A, %d %B %Y} · {counts['active_alerts']:,} active safety alerts across "
-           f"{counts['patients']:,} patients.",
-           "Every prescription is checked by the database")
-activity = db.daily_activity(conn, days=30)
-month_rx = sum(d["prescriptions"] for d in activity)
-month_alerts = sum(d["alerts"] for d in activity)
+recent = db.recent_prescriptions(conn, limit=8)
+alerts = db.get_active_alerts(conn, limit=8, priority=True)
 
-high_risk = conn.execute("SELECT count(*) AS n FROM Alert_Log WHERE NOT overridden AND risk_score >= %s",
-                         (0.66,)).fetchone()["n"]
+def orders(rows):
+    if not rows:
+        ui.empty_state("file", "No prescriptions yet")
+        return
+    ui.table([{"rx": f"RX-{r['prescription_id']:05d}", "patient": r["patient"],
+               "doctor": r["doctor"], "medicines": r["medicines"], "alerts": r["alerts"]}
+              for r in rows],
+             [("rx", "Order", "strong"), ("patient", "Patient", ""),
+              ("doctor", "Prescriber", ""), ("medicines", "Medicines", ""),
+              ("alerts", "Alerts", "num")])
 
-c1, c2, c3, c4, c5 = st.columns(5)
-with c1:
-    ui.kpi("Patients", counts["patients"], "Registered profiles", "users", "brand")
-with c2:
-    ui.kpi("Prescriptions", counts["prescriptions"], f"Written by {counts['doctors']} doctors", "file", "teal")
-with c3:
-    ui.kpi("Active alerts", counts["active_alerts"], f"{counts['major_alerts']} major to review",
-           "alert", "danger")
-with c4:
-    ui.kpi("High-risk alerts", high_risk, "Model risk score ≥ 66%", "activity", "danger")
-with c5:
-    ui.kpi("Overrides", counts["overridden_alerts"], "With a recorded reason", "history")
-
-st.write("")
-left, right = st.columns([1.35, 1], gap="medium")
-
-with left:
-    with st.container(border=True, key="card_1"):
-        ui.card_title("Activity · last 30 days", f"{month_rx} prescriptions written and {month_alerts} alerts raised "
-                                                "(square-root scale, so small days stay visible).")
-        df = pd.DataFrame(activity)
-        df["day"] = pd.to_datetime(df["day"])
-        long = df.melt(id_vars="day", value_vars=["prescriptions", "alerts"], var_name="series", value_name="count")
-        long["series"] = long["series"].map({"prescriptions": "Prescriptions", "alerts": "Alerts"})
-        base = alt.Chart(long).encode(
-            x=alt.X("day:T", title=None, axis=alt.Axis(format="%d %b", labelColor="#8A98A8", grid=False, ticks=False,
-                                                      domain=False, tickCount=8, labelPadding=8)),
-            y=alt.Y("count:Q", title=None, scale=alt.Scale(type="sqrt"),
-                    axis=alt.Axis(gridColor="#EEF3F7", labelColor="#8A98A8", domain=False, ticks=False,
-                                  values=[0, 5, 25, 50, 100, 200, 300, 400], format="d", minExtent=34)),
-            color=alt.Color("series:N", scale=alt.Scale(domain=["Prescriptions", "Alerts"],
-                                                        range=[ui.BRAND, ui.SEVERITY_STYLE["MAJOR"]["color"]]),
-                            legend=alt.Legend(orient="top", title=None, labelColor="#5C6B7D", symbolType="circle",
-                                              symbolSize=70, symbolOpacity=1)),
-        )
-        area = base.mark_area(opacity=0.08, interpolate="monotone")
-        line = base.mark_line(strokeWidth=2.2, interpolate="monotone")
-        points = base.transform_filter("datum.count > 0").mark_circle(size=46, opacity=1).encode(
-            tooltip=[alt.Tooltip("day:T", title="Day", format="%d %b"), alt.Tooltip("series:N", title="Series"),
-                     alt.Tooltip("count:Q", title="Count")])
-        chart = ui.chart_style(area + line + points, 420)
-        st.altair_chart(chart, width="stretch", theme=None)
-
-with right:
-    with st.container(border=True, key="card_2"):
-        ui.card_title("Needs review", "Newest active alerts")
-        latest = db.get_active_alerts(conn)[:4]
-        if not latest:
-            ui.empty_state("check", "All clear", "No active alerts need attention.")
-        else:
-            ui.alert_list(latest, meta=lambda a: f"{a['patient']} · {a['created_at']:%d %b, %H:%M}")
-            st.page_link("pages/3_Alerts.py", label="Open safety alerts", icon=":material/arrow_forward:")
-
-st.write("")
-left2, right2 = st.columns([1.35, 1], gap="medium")
-
-with left2:
-    with st.container(border=True, key="card_3"):
-        ui.card_title("Active alerts by type", "Stacked by severity. Every alert was written by the database "
-                                               "trigger.")
-        breakdown = db.alert_breakdown(conn)
-        if not breakdown:
-            ui.empty_state("shield", "No active alerts", "Alerts appear here as prescriptions are checked.")
-        else:
-            bdf = pd.DataFrame(breakdown)
-            bdf["Type"] = bdf["alert_type"].map(ui.ALERT_TYPE_LABEL).fillna(bdf["alert_type"])
-            bdf["Severity"] = bdf["severity"].str.capitalize()
-            order = ["Major", "Moderate", "Minor"]
-            chart = (
-                alt.Chart(bdf)
-                .transform_calculate(rank="indexof(['Major','Moderate','Minor'], datum.Severity)")
-                .mark_bar(cornerRadiusEnd=4, stroke="#FFFFFF", strokeWidth=2, height=28)
-                .encode(
-                    y=alt.Y("Type:N", title=None, sort="-x",
-                            axis=alt.Axis(labelFontSize=12, labelColor="#3C4E63", labelLimit=180, ticks=False,
-                                          domain=False, labelPadding=8, minExtent=130)),
-                    x=alt.X("sum(n):Q", title=None,
-                            axis=alt.Axis(tickMinStep=1, gridColor="#EEF3F7", labelColor="#8A98A8", domain=False,
-                                          ticks=False)),
-                    color=alt.Color("Severity:N", sort=order,
-                                    scale=alt.Scale(domain=order,
-                                                    range=[ui.SEVERITY_STYLE[s.upper()]["color"] for s in order]),
-                                    legend=alt.Legend(orient="top", title=None, labelColor="#5C6B7D",
-                                                      symbolType="circle", symbolSize=70)),
-                    order=alt.Order("rank:Q"),
-                    tooltip=[alt.Tooltip("Type:N"), alt.Tooltip("Severity:N"), alt.Tooltip("n:Q", title="Alerts")],
-                )
-            )
-            chart = ui.chart_style(chart, 190)
-            st.altair_chart(chart, width="stretch", theme=None)
-
-with right2:
-    with st.container(border=True, key="card_4"):
-        ui.card_title("Medicines raising alerts", "Active alerts per medicine")
-        top = db.top_alert_medicines(conn, limit=6)
-        if not top:
-            ui.empty_state("pill", "Nothing flagged", "No medicine has an active alert.")
-        else:
-            ui.bar_list([(t["medication"], t["alerts"], f"{t['major']} major") for t in top])
-
-with st.container(border=True, key="card_5"):
-    head, action = st.columns([4, 1])
-    with head:
-        ui.card_title("Recent prescriptions", "Latest prescriptions and how many alerts the trigger raised.")
-    if role in ("doctor", "admin"):
-        action.page_link("pages/2_Prescriptions.py", label="New prescription", icon=":material/add:")
-    recent = db.recent_prescriptions(conn, limit=7)
-    if not recent:
-        ui.empty_state("file", "No prescriptions yet", "Write the first one from the Prescriptions page.")
+if role == "doctor":
+    ui.page_header("Doctor workspace", "Prescribe medicines and review database safety alerts.", "Clinical")
+    st.caption("This demo uses a shared doctor login. Counts cover the dataset; individual clinician attribution is unavailable.")
+    a, b, c = st.columns(3)
+    with a: ui.kpi("Active alerts", counts["active_alerts"], f"{counts['major_alerts']} major", "alert", "danger")
+    with b: ui.kpi("Patients", counts["patients"], "In the demo database", "users")
+    with c: ui.kpi("Prescriptions", counts["prescriptions"], "All prescribers", "file")
+    st.page_link("pages/2_Prescriptions.py", label="Create prescription", icon=":material/add:")
+    st.subheader("Alerts to review")
+    if alerts:
+        ui.alert_list(alerts[:5], meta=lambda a: a["patient"])
+        st.page_link("pages/3_Alerts.py", label="Open safety alerts", icon=":material/arrow_forward:")
     else:
-        for r in recent:
-            r["rx"] = f"RX-{r['prescription_id']:05d}"
-            r["date"] = f"{r['prescribed_date']:%d %b %Y}"
-            r["alert_pill"] = (ui.neutral_pill(f"{r['alerts']} alert" + ("s" if r["alerts"] != 1 else ""),
-                                               "#A94444", "#FCF2F2", "#F2D6D6") if r["alerts"]
-                               else ui.neutral_pill("Clear", "#2F7A5E", "#EFF8F4", "#CDE9DD"))
-        ui.table(recent, [("rx", "Prescription", "strong"), ("date", "Date", "num"), ("patient", "Patient", ""),
-                          ("doctor", "Doctor", ""), ("medicines", "Medicines", ""),
-                          ("alert_pill", "Safety", "html")])
+        ui.empty_state("check", "No active alerts")
+    st.subheader("Recent prescriptions")
+    orders(recent[:5])
+elif role == "pharmacist":
+    ui.page_header("Pharmacist workspace", "Find a prescription and check its medicines and safety alerts.", "Clinical review")
+    st.caption("Review only: this version does not record a dispensing decision or mark an order as dispensed.")
+    a, b = st.columns(2)
+    with a: ui.kpi("Active alerts", counts["active_alerts"], "Across saved orders", "alert", "danger")
+    with b: ui.kpi("Major alerts", counts["major_alerts"], "Check with prescriber", "shield", "danger")
+    st.page_link("pages/2_Prescriptions.py", label="Find and review a prescription", icon=":material/search:")
+    st.page_link("pages/3_Alerts.py", label="Inspect active safety alerts", icon=":material/notifications:")
+else:
+    ui.page_header("Administrator workspace", "Manage patient access and monitor data and audits.", "Operations")
+    a, b, c, d = st.columns(4)
+    with a: ui.kpi("Patients", counts["patients"], "Registered records", "users")
+    with b: ui.kpi("Medicines", counts["medications"], "In the catalog", "pill")
+    with c: ui.kpi("Prescriptions", counts["prescriptions"], "Created by doctors", "file")
+    with d: ui.kpi("Overrides", counts["overridden_alerts"], "Recorded reasons", "history")
+    st.page_link("pages/1_Patients.py", label="Register patient or manage login", icon=":material/group:")
+    st.page_link("pages/5_Analytics.py", label="Review analytics and audit", icon=":material/insights:")
+    st.subheader("Recent prescriptions")
+    orders(recent[:5])
+    st.page_link("pages/2_Prescriptions.py", label="Open prescription history", icon=":material/arrow_forward:")
+    st.caption("Prescribing and clinical overrides remain doctor actions.")

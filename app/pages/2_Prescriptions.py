@@ -9,6 +9,7 @@ from medisentinel import constants, db
 from ml.score import alert_inputs, predict_risk
 
 conn = session.require_login()
+role = session.get_role()
 
 ui.page_header("Prescriptions", "Safety problems show up as you choose medicines. The database trigger makes the "
                                 "final check when you save.", eyebrow="Clinical")
@@ -42,6 +43,8 @@ def show_context(profile):
     ui.chips(profile["conditions"], empty="None recorded")
     ui.label("Allergies")
     ui.chips([a["substance"] for a in profile["allergies"]], warn=True, empty="No known allergies")
+    if any(a["med_id"] is None for a in profile["allergies"]):
+        st.warning("A free-text allergy is not linked to a medicine. Review it manually before prescribing.")
 
 
 def empty_items():
@@ -82,7 +85,8 @@ if session.can_prescribe():
                     ui.label("1 · Patient and prescriber")
                     p1, p2 = st.columns(2)
                     patient_label = p1.selectbox("Patient", options=patient_labels, key="rx_patient")
-                    doctor_label = p2.selectbox("Prescribing doctor", options=list(doctor_options.keys()))
+                    doctor_label = p2.selectbox("Prescribing doctor", options=list(doctor_options.keys()),
+                                                help="Demo uses a shared doctor login. Select the actual prescriber; the login cannot verify individual identity.")
                     patient_id = patient_options[patient_label]
 
                     ui.label("2 · Medicines")
@@ -109,7 +113,9 @@ if session.can_prescribe():
                                      disabled=not rows, width="stretch")
 
             profile = db.patient_profile(conn, patient_id)
-            preview = sorted(db.preview_conflicts(conn, patient_id, [i["med_id"] for i in items]),
+            chosen_meds = [i["med_id"] for i in items]
+            preview = sorted(db.preview_conflicts(conn, patient_id, chosen_meds)
+                             + db.preview_duplicate_therapy(conn, patient_id, chosen_meds),
                              key=lambda a: SEVERITY_RANK.get(a["severity"], 3))
 
             with side_col:
@@ -124,6 +130,7 @@ if session.can_prescribe():
                         majors = sum(1 for a in preview if a["severity"] == "MAJOR")
                         st.warning(f"{len(preview)} problem(s) found, {majors} major.", icon=":material/warning:")
                         ui.alert_list(preview)
+                    st.caption("The database also checks configured dose limits when saving. A clear preview is not final clearance.")
                 with st.container(border=True, key="card_3"):
                     ui.card_title(profile["full_name"], f"Patient #{profile['patient_id']} · "
                                                         f"{ui.age_of(profile['date_of_birth'])} years")
@@ -181,6 +188,8 @@ if session.can_prescribe():
                                     ui.risk_meter(score)
                                     if live:
                                         st.caption("Live model estimate")
+                                    if score is not None:
+                                        st.caption("Experimental FAERS report-seriousness estimate; not a clinical probability.")
                             st.page_link("pages/3_Alerts.py", label="Review in Safety alerts",
                                          icon=":material/arrow_forward:")
                 st.toast(f"RX-{prescription_id:05d} saved", icon=":material/check_circle:")
@@ -189,5 +198,40 @@ if session.can_prescribe():
         show_history()
 else:
     with tabs[0]:
-        st.caption("Read-only access: pharmacists can view prescriptions but not write them.")
-        show_history()
+        if role == "pharmacist":
+            st.caption("Search by patient name or prescription number. Review the order and recorded alerts with the patient before dispensing.")
+            query = st.text_input("Find prescription", placeholder="Patient name or RX-00001",
+                                  icon=":material/search:")
+            if not query.strip():
+                ui.empty_state("file", "Find an order", "Enter the patient name or prescription number.")
+            else:
+                normalized = query.strip().upper()
+                rx_id = int(normalized[3:]) if normalized.startswith("RX-") and normalized[3:].isdigit() else None
+                matches = db.recent_prescriptions(conn, limit=20, prescription_id=rx_id,
+                                                  search="" if rx_id else query.strip())
+                if not matches:
+                    ui.empty_state("file", "No matching prescription", "Check the name or number and try again.")
+                else:
+                    choices = {f"RX-{r['prescription_id']:05d} · {r['patient']} · {r['prescribed_date']:%d %b %Y}": r
+                               for r in matches}
+                    selected = choices[st.selectbox("Matching orders", list(choices))]
+                    items, recorded = db.prescription_details(conn, selected["prescription_id"])
+                    st.subheader(f"RX-{selected['prescription_id']:05d} · {selected['patient']}")
+                    st.caption(f"Prescribed by {selected['doctor']} · status: {selected['status']}")
+                    ui.label("Medicines on this order")
+                    ui.table(items, [("medication", "Medicine", "strong"), ("dose", "Dose", ""),
+                                     ("frequency", "Frequency", "")])
+                    ui.label("Safety check")
+                    if not recorded:
+                        st.success("No alert was recorded for this order. Confirm the patient's current medicines and allergies.")
+                    else:
+                        active = [a for a in recorded if not a["overridden"]]
+                        if any(a["severity"] == "MAJOR" for a in active):
+                            st.warning("An active major alert is recorded. Discuss it with the prescriber before dispensing.")
+                        for alert in recorded:
+                            status = "Doctor override recorded" if alert["overridden"] else "Active alert"
+                            st.markdown(f"**{alert['medication']} · {alert['severity']} {alert['alert_type']}** — {status}")
+                            st.write(alert["message"])
+                    st.caption("This screen is read-only; it does not record a pharmacist decision or dispense medicines.")
+        else:
+            show_history()
