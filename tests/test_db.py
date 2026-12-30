@@ -36,6 +36,23 @@ def med(doctor):
 
 
 @pytest.fixture
+def brand(admin):
+    """Adds a brand of a generic medicine and removes it after the test. List it before new_patient,
+    so that the patient's prescriptions are removed first."""
+    created = []
+
+    def add(name, generic):
+        created.append(admin.execute("INSERT INTO Medication (name, generic_name, drug_class) "
+                                     "SELECT %s, generic_name, drug_class FROM Medication "
+                                     "WHERE generic_name = %s ORDER BY med_id LIMIT 1 RETURNING med_id",
+                                     (name, generic)).fetchone()["med_id"])
+        return created[-1]
+
+    yield add
+    admin.execute("DELETE FROM Medication WHERE med_id = ANY(%s)", (created,))
+
+
+@pytest.fixture
 def new_patient(doctor, admin):
     """A patient with a peptic ulcer, removed again (with everything that refers to them) after the test."""
     patient_id = db.add_patient(admin, "Test Patient", datetime.date(1960, 5, 1), "M", "normal", "normal",
@@ -155,14 +172,14 @@ def test_patient_profile_shows_what_the_trigger_checks(doctor, med, new_patient)
     assert db.patient_profile(doctor, 999999) is None
 
 
-def test_duplicate_therapy_preview_matches_trigger(doctor, med, new_patient):
+def test_duplicate_therapy_preview_matches_trigger(doctor, med, brand, new_patient):
     clinician = first_doctor(doctor)
     db.create_prescription(doctor, new_patient, clinician,
                            [{"med_id": med("Warfarin"), "dose": "5 mg", "frequency": "once daily"}])
-    brand = med("Warf")
-    preview = db.preview_duplicate_therapy(doctor, new_patient, [brand])
+    brand_id = brand("Test Warfarin Brand", "warfarin")
+    preview = db.preview_duplicate_therapy(doctor, new_patient, [brand_id])
     _, alerts = db.create_prescription(doctor, new_patient, clinician,
-                                       [{"med_id": brand, "dose": "5 mg", "frequency": "once daily"}])
+                                       [{"med_id": brand_id, "dose": "5 mg", "frequency": "once daily"}])
     assert any(a["alert_type"] == "DUPLICATE_THERAPY" for a in preview)
     assert any(a["alert_type"] == "DUPLICATE_THERAPY" for a in alerts)
 
@@ -288,11 +305,11 @@ def test_dispense_list_tells_pharmacist_what_can_be_sold(doctor, pharmacist, adm
     assert {d for d, _ in decisions().values()} == {"STOP"}
 
 
-def test_dispense_list_catches_allergy_to_same_ingredient(doctor, pharmacist, admin, med, new_patient):
+def test_dispense_list_catches_allergy_to_same_ingredient(doctor, pharmacist, admin, med, brand, new_patient):
     admin.execute("INSERT INTO Allergy (patient_id, med_id, reaction) VALUES (%s, %s, 'rash')",
                   (new_patient, med("Metformin")))
     db.create_prescription(doctor, new_patient, first_doctor(doctor), [
-        {"med_id": med("Glycomet"), "dose": "500 mg", "frequency": "once daily"},
+        {"med_id": brand("Test Metformin Brand", "metformin"), "dose": "500 mg", "frequency": "once daily"},
         {"med_id": med("Warfarin"), "dose": "5 mg", "frequency": "once daily"}])
     result = {r["medicine"]: r["decision"] for r in db.dispense_list(pharmacist, new_patient)}
-    assert result == {"Glycomet": "ASK", "Warfarin": "SELL"}
+    assert result == {"Test Metformin Brand": "ASK", "Warfarin": "SELL"}
