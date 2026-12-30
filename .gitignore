@@ -29,3 +29,10 @@ build/
 nlp/output/
 nlp/gold/gold_sheet.csv
 ml/data/
+
+# local presentation builds and running app logs
+.presentation-draft/
+.streamlit.*.log
+*.inspect.ndjson
+MediSentinel_Evaluator_*.pptx
+!MediSentinel_Evaluator_Story_Final_v3.pptx
