@@ -13,6 +13,35 @@ def rule_totals(conn):
     """).fetchall()
 
 
+def rules_in_review(conn):
+    """FDA rules extracted from labels that still wait for a reviewer."""
+    return conn.execute("SELECT count(*) AS n FROM ms_ext.rule_review WHERE status = 'PENDING'").fetchone()["n"]
+
+
+def review_by_severity(conn):
+    """Extracted rules waiting for review, by type and severity."""
+    return conn.execute("""
+        SELECT initcap(kind) AS kind, severity, count(*) AS rules
+        FROM ms_ext.rule_review WHERE status = 'PENDING'
+        GROUP BY 1, 2 ORDER BY 1, 2
+    """).fetchall()
+
+
+def review_per_medicine(conn, limit=5):
+    """Medicines with the most rules waiting for review (catalogue generics only)."""
+    return conn.execute("""
+        WITH r AS (
+            SELECT med_id FROM ms_ext.rule_review WHERE status = 'PENDING'
+            UNION ALL
+            SELECT other_med_id FROM ms_ext.rule_review WHERE status = 'PENDING' AND other_med_id IS NOT NULL
+        )
+        SELECT m.name AS medicine, count(*) AS rules
+        FROM r JOIN Medication m USING (med_id)
+        WHERE m.rxcui IS NOT NULL OR m.med_id <= 10
+        GROUP BY m.name ORDER BY rules DESC, m.name LIMIT %s
+    """, (limit,)).fetchall()
+
+
 def alert_totals(conn):
     return conn.execute("""
         SELECT count(*) AS total, count(risk_score) AS scored,

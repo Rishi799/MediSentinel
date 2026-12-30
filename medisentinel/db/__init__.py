@@ -326,6 +326,55 @@ def prescription_details(conn, prescription_id):
     return items, alerts
 
 
+# Active ingredients of a medicine, first word each: 'sitagliptin and metformin hydrochloride' -> sitagliptin, metformin
+_INGREDIENTS = r"""
+    SELECT split_part(regexp_replace(btrim(part), '^(sodium|potassium|calcium|magnesium|zinc|ferrous)\s+', ''), ' ', 1)
+    FROM regexp_split_to_table(lower(coalesce({0}.generic_name, {0}.name)), '\s*(,|;|/|\mand\M)\s*') part
+    WHERE btrim(part) <> ''
+"""
+
+
+def dispense_list(conn, patient_id):
+    """Every prescribed medicine of one patient with what the pharmacist can do: SELL, ASK or STOP.
+
+    STOP: the order is stopped, not started yet or finished. ASK: an alert has not been overridden by a doctor,
+    or the medicine shares an ingredient with a recorded allergy (the trigger matches only the same medicine).
+    SELL: neither. Nothing is written.
+    """
+    return conn.execute(f"""
+        SELECT p.prescription_id, p.prescribed_date, d.full_name AS doctor, m.name AS medicine,
+               i.dose, i.frequency,
+               CASE WHEN p.status <> 'ACTIVE' OR i.start_date > CURRENT_DATE OR i.end_date < CURRENT_DATE THEN 'STOP'
+                    WHEN a.open_alerts > 0 OR s.allergy IS NOT NULL THEN 'ASK'
+                    ELSE 'SELL' END AS decision,
+               CASE WHEN p.status <> 'ACTIVE' THEN 'Prescription was stopped'
+                    WHEN i.start_date > CURRENT_DATE THEN 'Starts on ' || to_char(i.start_date, 'DD Mon YYYY')
+                    WHEN i.end_date < CURRENT_DATE THEN 'Ended on ' || to_char(i.end_date, 'DD Mon YYYY')
+                    WHEN a.open_alerts > 0 THEN a.open_messages
+                    WHEN s.allergy IS NOT NULL THEN 'Same ingredient as allergy: ' || s.allergy
+                    WHEN a.reasons IS NOT NULL THEN 'Doctor approved: ' || a.reasons
+                    ELSE 'No safety alert' END AS reason
+        FROM Prescription p
+        JOIN Doctor d USING (doctor_id)
+        JOIN Prescription_Item i USING (prescription_id)
+        JOIN Medication m USING (med_id)
+        CROSS JOIN LATERAL (
+            SELECT count(*) FILTER (WHERE NOT overridden) AS open_alerts,
+                   string_agg(message, '; ' ORDER BY alert_id) FILTER (WHERE NOT overridden) AS open_messages,
+                   string_agg(override_reason, '; ' ORDER BY alert_id) FILTER (WHERE overridden) AS reasons
+            FROM Alert_Log WHERE item_id = i.item_id
+        ) a
+        CROSS JOIN LATERAL (
+            SELECT string_agg(DISTINCT am.name, ', ') AS allergy
+            FROM Allergy al JOIN Medication am ON am.med_id = al.med_id
+            WHERE al.patient_id = p.patient_id AND am.med_id <> m.med_id
+              AND EXISTS ({_INGREDIENTS.format('m')} INTERSECT {_INGREDIENTS.format('am')})
+        ) s
+        WHERE p.patient_id = %s
+        ORDER BY p.prescription_id DESC, i.item_id
+    """, (patient_id,)).fetchall()
+
+
 def patient_profile(conn, patient_id):
     """One patient with the facts the safety trigger checks: conditions, allergies, active medicines.
 
