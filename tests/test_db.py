@@ -267,3 +267,32 @@ def test_activity_summaries(pharmacist):
     assert len(days) == 7 and days[-1]["day"] == datetime.date.today()
     top = db.top_alert_medicines(pharmacist, limit=3)
     assert len(top) <= 3 and all(t["major"] <= t["alerts"] for t in top)
+
+
+def test_dispense_list_tells_pharmacist_what_can_be_sold(doctor, pharmacist, admin, med, new_patient):
+    items = [{"med_id": med("Warfarin"), "dose": "5 mg", "frequency": "once daily"},
+             {"med_id": med("Aspirin"), "dose": "75 mg", "frequency": "once daily"}]
+    prescription_id, alerts = db.create_prescription(doctor, new_patient, first_doctor(doctor), items)
+
+    def decisions():
+        return {r["medicine"]: (r["decision"], r["reason"]) for r in db.dispense_list(pharmacist, new_patient)}
+
+    assert decisions()["Warfarin"][0] == "SELL"
+    assert decisions()["Aspirin"][0] == "ASK" and "peptic ulcer" in decisions()["Aspirin"][1]
+    db.override_alert(doctor, alerts[0]["alert_id"], "Low dose")
+    assert decisions()["Aspirin"][0] == "ASK"  # another alert is still open
+    for alert in alerts[1:]:
+        db.override_alert(doctor, alert["alert_id"], "Low dose")
+    assert decisions()["Aspirin"][0] == "SELL" and "Low dose" in decisions()["Aspirin"][1]
+    admin.execute("UPDATE Prescription SET status = 'STOPPED' WHERE prescription_id = %s", (prescription_id,))
+    assert {d for d, _ in decisions().values()} == {"STOP"}
+
+
+def test_dispense_list_catches_allergy_to_same_ingredient(doctor, pharmacist, admin, med, new_patient):
+    admin.execute("INSERT INTO Allergy (patient_id, med_id, reaction) VALUES (%s, %s, 'rash')",
+                  (new_patient, med("Metformin")))
+    db.create_prescription(doctor, new_patient, first_doctor(doctor), [
+        {"med_id": med("Glycomet"), "dose": "500 mg", "frequency": "once daily"},
+        {"med_id": med("Warfarin"), "dose": "5 mg", "frequency": "once daily"}])
+    result = {r["medicine"]: r["decision"] for r in db.dispense_list(pharmacist, new_patient)}
+    assert result == {"Glycomet": "ASK", "Warfarin": "SELL"}

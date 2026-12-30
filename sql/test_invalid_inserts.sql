@@ -1,5 +1,7 @@
 -- MediSentinel: invalid writes that the database itself must refuse.
--- Run:  psql -U ms_admin -d medisentinel -v VERBOSITY=terse -f sql/test_invalid_inserts.sql
+-- Run:  psql -U postgres -d medisentinel -v VERBOSITY=terse -f sql/test_invalid_inserts.sql
+-- (as postgres so that every row reaches its constraint: ms_admin may not write prescriptions,
+--  so as ms_admin the two prescription lines stop earlier with "permission denied")
 -- Every statement below breaks a rule, so nothing is saved.
 
 -- gender must be M, F or O

@@ -11,15 +11,22 @@ from ml.score import alert_inputs, predict_risk
 conn = session.require_login()
 role = session.get_role()
 
-ui.page_header("Prescriptions", "Safety problems show up as you choose medicines. The database trigger makes the "
-                                "final check when you save.", eyebrow="Clinical")
+SUBTITLE = {
+    "doctor": "Safety problems show up as you choose medicines. The database trigger makes the final check when you save.",
+    "pharmacist": "Choose a patient to see which prescribed medicines can be sold.",
+}
+ui.page_header("Prescriptions", SUBTITLE.get(role, "Every prescription written by the doctors."), eyebrow="Clinical")
 
-tabs = st.tabs(["New prescription", "History"] if session.can_prescribe() else ["History"])
+tabs = st.tabs({"doctor": ["New prescription", "History"],
+                "pharmacist": ["Medicines to sell", "All prescriptions"]}.get(role, ["History"]))
 SEVERITY_RANK = {"MAJOR": 0, "MODERATE": 1, "MINOR": 2}
 
 
-def show_history():
-    recent = db.recent_prescriptions(conn, limit=50)
+def show_history(search="", prescription_id=None):
+    recent = db.recent_prescriptions(conn, limit=50, search=search, prescription_id=prescription_id)
+    if not recent and (search or prescription_id):
+        ui.empty_state("file", "No matching prescription", "Check the name or number and try again.")
+        return
     if not recent:
         ui.empty_state("file", "No prescriptions yet", "Saved prescriptions appear here.")
         return
@@ -28,12 +35,50 @@ def show_history():
         r["date"] = f"{r['prescribed_date']:%d %b %Y}"
         r["alert_pill"] = (ui.neutral_pill(f"{r['alerts']} alert" + ("s" if r["alerts"] != 1 else ""),
                                            "#A94444", "#FCF2F2", "#F2D6D6") if r["alerts"]
-                           else ui.neutral_pill("Clear", "#2F7A5E", "#EFF8F4", "#CDE9DD"))
+                           else ui.neutral_pill("No alert", "#2F7A5E", "#EFF8F4", "#CDE9DD"))
         r["status_pill"] = ui.neutral_pill((r["status"] or "").capitalize())
     ui.table(recent, [("rx", "Prescription", "strong"), ("date", "Date", "num"), ("patient", "Patient", ""),
-                      ("doctor", "Doctor", ""), ("medicines", "Medicines", ""), ("alert_pill", "Safety", "html"),
+                      ("doctor", "Doctor", ""), ("medicines", "Medicines", ""), ("alert_pill", "Alerts", "html"),
                       ("status_pill", "Status", "html")])
     st.caption("Latest 50 prescriptions.")
+
+
+DECISIONS = {"SELL": ("Can sell", "#2F7A5E", "#EFF8F4", "#CDE9DD"),
+             "ASK": ("Doctor's approval required", "#A94444", "#FCF2F2", "#F2D6D6"),
+             "STOP": ("Do not sell", "#516174", "#F6F9F8", "#E8EEF3")}
+
+
+def show_dispense():
+    """Pharmacist view: every prescribed medicine of one patient and whether it can be sold."""
+    options = {f"{p['full_name']} · #{p['patient_id']}": p["patient_id"] for p in db.list_patients(conn)}
+    if not options:
+        ui.empty_state("file", "No patients yet", "The administrator registers patients.")
+        return
+    patient_id = options[st.selectbox("Patient", list(options), help="Click and type a name to search.")]
+    profile = db.patient_profile(conn, patient_id)
+    rows = db.dispense_list(conn, patient_id)
+    st.caption(f"{ui.age_of(profile['date_of_birth'])} years · Allergies: "
+               + (", ".join(a["substance"] for a in profile["allergies"]) or "none recorded")
+               + " · Conditions: " + (", ".join(profile["conditions"]) or "none recorded"))
+    if not rows:
+        ui.empty_state("file", "Nothing to sell", "No doctor has written a prescription for this patient.")
+        return
+    count = {key: sum(r["decision"] == key for r in rows) for key in DECISIONS}
+    if count["ASK"]:
+        st.warning(f"{count['ASK']} of {len(rows)} medicines need the doctor's approval. "
+                   "Do not sell them until the doctor approves.", icon=":material/warning:")
+    elif count["SELL"]:
+        st.success(f"{count['SELL']} of {len(rows)} medicines can be sold.", icon=":material/verified:")
+    else:
+        st.info("None of these medicines can be sold now.", icon=":material/info:")
+    for r in rows:
+        r["rx"] = f"RX-{r['prescription_id']:05d}"
+        r["pill"] = ui.neutral_pill(*DECISIONS[r["decision"]])
+    ui.table(rows, [("medicine", "Medicine", "strong"), ("dose", "Dose", ""), ("frequency", "Frequency", ""),
+                    ("pill", "Sell?", "html"), ("reason", "Reason", ""), ("rx", "Prescription", ""),
+                    ("doctor", "Doctor", "")])
+    st.caption("Only medicines prescribed by a doctor are listed. Based on recorded alerts and allergies; "
+               "the pharmacist makes the final check.")
 
 
 def show_context(profile):
@@ -196,42 +241,17 @@ if session.can_prescribe():
 
     with tabs[1]:
         show_history()
+elif role == "pharmacist":
+    with tabs[0]:
+        show_dispense()
+    with tabs[1]:
+        query = st.text_input("Find prescription", placeholder="Patient name or RX-00001", icon=":material/search:")
+        text = query.strip()
+        number = text.upper().removeprefix("RX-")
+        rx_id = int(number) if number.isdecimal() and len(number) < 10 else None
+        show_history("" if rx_id else text, rx_id)
 else:
     with tabs[0]:
-        if role == "pharmacist":
-            st.caption("Search by patient name or prescription number. Review the order and recorded alerts with the patient before dispensing.")
-            query = st.text_input("Find prescription", placeholder="Patient name or RX-00001",
-                                  icon=":material/search:")
-            if not query.strip():
-                ui.empty_state("file", "Find an order", "Enter the patient name or prescription number.")
-            else:
-                normalized = query.strip().upper()
-                rx_id = int(normalized[3:]) if normalized.startswith("RX-") and normalized[3:].isdigit() else None
-                matches = db.recent_prescriptions(conn, limit=20, prescription_id=rx_id,
-                                                  search="" if rx_id else query.strip())
-                if not matches:
-                    ui.empty_state("file", "No matching prescription", "Check the name or number and try again.")
-                else:
-                    choices = {f"RX-{r['prescription_id']:05d} · {r['patient']} · {r['prescribed_date']:%d %b %Y}": r
-                               for r in matches}
-                    selected = choices[st.selectbox("Matching orders", list(choices))]
-                    items, recorded = db.prescription_details(conn, selected["prescription_id"])
-                    st.subheader(f"RX-{selected['prescription_id']:05d} · {selected['patient']}")
-                    st.caption(f"Prescribed by {selected['doctor']} · status: {selected['status']}")
-                    ui.label("Medicines on this order")
-                    ui.table(items, [("medication", "Medicine", "strong"), ("dose", "Dose", ""),
-                                     ("frequency", "Frequency", "")])
-                    ui.label("Safety check")
-                    if not recorded:
-                        st.success("No alert was recorded for this order. Confirm the patient's current medicines and allergies.")
-                    else:
-                        active = [a for a in recorded if not a["overridden"]]
-                        if any(a["severity"] == "MAJOR" for a in active):
-                            st.warning("An active major alert is recorded. Discuss it with the prescriber before dispensing.")
-                        for alert in recorded:
-                            status = "Doctor override recorded" if alert["overridden"] else "Active alert"
-                            st.markdown(f"**{alert['medication']} · {alert['severity']} {alert['alert_type']}** — {status}")
-                            st.write(alert["message"])
-                    st.caption("This screen is read-only; it does not record a pharmacist decision or dispense medicines.")
-        else:
-            show_history()
+        st.info("Prescriptions are written by doctors. As administrator you can see every prescription here, "
+                "and register new patients on the Patients page.", icon=":material/info:")
+        show_history()

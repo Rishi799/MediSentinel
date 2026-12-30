@@ -36,10 +36,14 @@ strong_signals = sum(1 for s in signals if s["evans_flag"] is True)
 override_rate = totals["overridden"] / totals["total"] if totals["total"] else 0
 
 k1, k2, k3, k4, k5 = st.columns(5)
+waiting = queries.rules_in_review(conn)
 with k1:
-    ui.kpi("FDA-sourced rules", learned_total,
-           f"{rule_rows['Interaction']['learned']:,} inter. · {rule_rows['Contraindication']['learned']:,} contra.",
-           "file", "brand")
+    if learned_total or not waiting:
+        ui.kpi("FDA-sourced rules", learned_total,
+               f"{rule_rows['Interaction']['learned']:,} inter. · {rule_rows['Contraindication']['learned']:,} contra.",
+               "file", "brand")
+    else:
+        ui.kpi("FDA rules in review", waiting, "Extracted, not active yet", "file", "brand")
 with k2:
     ui.kpi("Curated rules", curated_total, "Hand-written rules", "shield")
 with k3:
@@ -57,9 +61,14 @@ left, right = st.columns([1.2, 1], gap="medium")
 # ---------------- rules learned ----------------
 with left:
     with st.container(border=True, key="card_1"):
-        ui.card_title("FDA-sourced rules", "Rules with a source label ID, grouped by severity. "
-                                           "Source ID alone does not prove human review.")
-        learned = pd.DataFrame(queries.learned_by_severity(conn))
+        in_review = not learned_total and waiting > 0
+        if in_review:
+            ui.card_title("Rules extracted from FDA labels", f"{waiting:,} rules found by the NLP extractor, grouped by "
+                                                             "severity. They are waiting for review and do not raise alerts yet.")
+        else:
+            ui.card_title("FDA-sourced rules", "Rules with a source label ID, grouped by severity. "
+                                               "Source ID alone does not prove human review.")
+        learned = pd.DataFrame(queries.review_by_severity(conn) if in_review else queries.learned_by_severity(conn))
         learned = learned[(learned["rules"] > 0) & learned["severity"].isin(SEVERITIES)] if len(learned) else learned
         if learned.empty:
             ui.empty_state("file", "No learned rules yet", "Run the extractor and the rule bridge.")
@@ -75,8 +84,8 @@ with left:
                          alt.Tooltip("sum(rules):Q", title="Rules")],
             ).transform_calculate(rank="indexof(['Major','Moderate','Minor'], datum.Severity)")
             st.altair_chart(styled(chart, 150), width="stretch", theme=None)
-            ui.label("Medicines with the most learned rules")
-            top = queries.rules_per_medicine(conn, limit=5)
+            ui.label("Medicines with the most extracted rules" if in_review else "Medicines with the most learned rules")
+            top = queries.review_per_medicine(conn, limit=5) if in_review else queries.rules_per_medicine(conn, limit=5)
             if top:
                 ui.bar_list([(r["medicine"], r["rules"], "rules") for r in top])
 
