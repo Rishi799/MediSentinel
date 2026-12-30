@@ -5,9 +5,10 @@ from medisentinel import db
 
 conn = session.require_login()
 role = session.get_role()
-counts = db.dashboard_counts(conn)
-recent = db.recent_prescriptions(conn, limit=8)
-alerts = db.get_active_alerts(conn, limit=8, priority=True)
+if role != "pharmacist":
+    counts = db.dashboard_counts(conn)
+    recent = db.recent_prescriptions(conn, limit=8)
+    alerts = db.get_active_alerts(conn, limit=8, priority=True)
 
 def orders(rows):
     if not rows:
@@ -37,13 +38,10 @@ if role == "doctor":
     st.subheader("Recent prescriptions")
     orders(recent[:5])
 elif role == "pharmacist":
-    ui.page_header("Pharmacist workspace", "Find a prescription and check its medicines and safety alerts.", "Clinical review")
-    st.caption("Review only: this version does not record a dispensing decision or mark an order as dispensed.")
-    a, b = st.columns(2)
-    with a: ui.kpi("Active alerts", counts["active_alerts"], "Across saved orders", "alert", "danger")
-    with b: ui.kpi("Major alerts", counts["major_alerts"], "Check with prescriber", "shield", "danger")
-    st.page_link("pages/2_Prescriptions.py", label="Find and review a prescription", icon=":material/search:")
-    st.page_link("pages/3_Alerts.py", label="Inspect active safety alerts", icon=":material/notifications:")
+    ui.page_header("Pharmacist workspace", "Select a patient and review current prescribed medicines.", "Clinical review")
+    st.page_link("pages/2_Prescriptions.py", label="Review a patient's medicines", icon=":material/search:")
+    st.caption("Check the patient and prescription, then review recorded concerns with the prescriber. "
+               "This app does not record a dispensing decision.")
 else:
     ui.page_header("Administrator workspace", "Manage patient access and monitor data and audits.", "Operations")
     a, b, c, d = st.columns(4)

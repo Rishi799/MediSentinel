@@ -17,8 +17,7 @@ SUBTITLE = {
 }
 ui.page_header("Prescriptions", SUBTITLE.get(role, "Every prescription written by the doctors."), eyebrow="Clinical")
 
-tabs = st.tabs({"doctor": ["New prescription", "History"],
-                "pharmacist": ["Medicines to sell", "All prescriptions"]}.get(role, ["History"]))
+tabs = st.tabs(["New prescription", "History"] if role == "doctor" else ["History"]) if role != "pharmacist" else None
 SEVERITY_RANK = {"MAJOR": 0, "MODERATE": 1, "MINOR": 2}
 
 
@@ -54,14 +53,18 @@ def show_dispense():
     if not options:
         ui.empty_state("file", "No patients yet", "The administrator registers patients.")
         return
-    patient_id = options[st.selectbox("Patient", list(options), help="Click and type a name to search.")]
+    selected = st.selectbox("Patient", list(options), index=None, placeholder="Search and select a patient")
+    if selected is None:
+        ui.empty_state("file", "Select a patient", "Search by name to review current prescribed medicines.")
+        return
+    patient_id = options[selected]
     profile = db.patient_profile(conn, patient_id)
-    rows = db.dispense_list(conn, patient_id)
+    rows = [row for row in db.dispense_list(conn, patient_id) if row["decision"] != "STOP"]
     st.caption(f"{ui.age_of(profile['date_of_birth'])} years · Allergies: "
                + (", ".join(a["substance"] for a in profile["allergies"]) or "none recorded")
                + " · Conditions: " + (", ".join(profile["conditions"]) or "none recorded"))
     if not rows:
-        ui.empty_state("file", "Nothing to sell", "No doctor has written a prescription for this patient.")
+        ui.empty_state("file", "No current medicines", "No active prescription item is ready for review.")
         return
     count = {key: sum(r["decision"] == key for r in rows) for key in DECISIONS}
     if count["ASK"]:
@@ -176,7 +179,7 @@ if session.can_prescribe():
                         majors = sum(1 for a in preview if a["severity"] == "MAJOR")
                         st.warning(f"{len(preview)} problem(s) found, {majors} major.", icon=":material/warning:")
                         ui.alert_list(preview)
-                    st.caption("The database also checks configured dose limits when saving. A clear preview is not final clearance.")
+                    st.caption("A clear preview is not final clearance. This demo has no configured dose-limit rules.")
                 with st.container(border=True, key="card_3"):
                     ui.card_title(profile["full_name"], f"Patient #{profile['patient_id']} · "
                                                         f"{ui.age_of(profile['date_of_birth'])} years")
@@ -243,14 +246,7 @@ if session.can_prescribe():
     with tabs[1]:
         show_history()
 elif role == "pharmacist":
-    with tabs[0]:
-        show_dispense()
-    with tabs[1]:
-        query = st.text_input("Find prescription", placeholder="Patient name or RX-00001", icon=":material/search:")
-        text = query.strip()
-        number = text.upper().removeprefix("RX-")
-        rx_id = int(number) if number.isdecimal() and len(number) < 10 else None
-        show_history("" if rx_id else text, rx_id)
+    show_dispense()
 else:
     with tabs[0]:
         st.info("Prescriptions are written by doctors. As administrator you can see every prescription here, "

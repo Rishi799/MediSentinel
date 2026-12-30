@@ -159,7 +159,7 @@ if can_register:
                 st.markdown(
                     "- **Conditions** are matched against contraindication rules.\n"
                     "- **Allergies** raise a major alert whenever that medicine is prescribed.\n"
-                    "- **Kidney and liver function** can be used by configured dose rules.\n\n"
+                    "- **Kidney and liver function** are stored in the patient record; this demo has no configured dose rules.\n\n"
                     "Every field is validated here, and again by database constraints.")
 
         with form_col:

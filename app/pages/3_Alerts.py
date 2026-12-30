@@ -11,7 +11,7 @@ from app.explain import explain_alert
 from ml.score import alert_inputs
 from medisentinel import db
 
-conn = session.require_login()
+conn = session.require_role("doctor", "admin")
 is_doctor = session.get_role() == "doctor"
 
 ui.page_header("Safety alerts", "Raised only by the database trigger. A doctor may override an alert with a "

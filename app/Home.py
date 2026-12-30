@@ -124,7 +124,7 @@ else:
     analytics = st.Page(pages / "5_Analytics.py", title="Analytics", icon=":material/insights:")
     menus = {
         "doctor": {"Workspace": [dashboard, patients, prescriptions, alerts], "Reference": [safety_data]},
-        "pharmacist": {"Workspace": [dashboard, patients, prescriptions, alerts]},
+        "pharmacist": {"Workspace": [dashboard, prescriptions]},
         "admin": {"Workspace": [dashboard, patients, prescriptions], "Review": [alerts, analytics, safety_data]},
     }
     nav = st.navigation(menus[role])
