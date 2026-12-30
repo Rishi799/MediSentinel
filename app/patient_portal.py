@@ -109,7 +109,7 @@ def overview(token):
                 else:
                     with portal.access(token) as conn:
                         portal.report(conn, medicine, onset, symptoms)
-                    st.success("Your report was recorded for your care team.")
+                    st.success("Your report was recorded.")
 
 
 def render():

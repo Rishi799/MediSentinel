@@ -13,7 +13,7 @@ role = session.get_role()
 
 SUBTITLE = {
     "doctor": "Safety problems show up as you choose medicines. The database trigger makes the final check when you save.",
-    "pharmacist": "Choose a patient to see which prescribed medicines can be sold.",
+    "pharmacist": "Choose a patient to review prescribed medicines and recorded safety alerts.",
 }
 ui.page_header("Prescriptions", SUBTITLE.get(role, "Every prescription written by the doctors."), eyebrow="Clinical")
 
@@ -43,13 +43,13 @@ def show_history(search="", prescription_id=None):
     st.caption("Latest 50 prescriptions.")
 
 
-DECISIONS = {"SELL": ("Can sell", "#2F7A5E", "#EFF8F4", "#CDE9DD"),
-             "ASK": ("Doctor's approval required", "#A94444", "#FCF2F2", "#F2D6D6"),
-             "STOP": ("Do not sell", "#516174", "#F6F9F8", "#E8EEF3")}
+DECISIONS = {"SELL": ("No recorded blocker", "#2F7A5E", "#EFF8F4", "#CDE9DD"),
+             "ASK": ("Contact prescriber", "#A94444", "#FCF2F2", "#F2D6D6"),
+             "STOP": ("Order not active", "#516174", "#F6F9F8", "#E8EEF3")}
 
 
 def show_dispense():
-    """Pharmacist view: every prescribed medicine of one patient and whether it can be sold."""
+    """Pharmacist view: prescribed medicines and recorded safety blockers for one patient."""
     options = {f"{p['full_name']} · #{p['patient_id']}": p["patient_id"] for p in db.list_patients(conn)}
     if not options:
         ui.empty_state("file", "No patients yet", "The administrator registers patients.")
@@ -65,19 +65,20 @@ def show_dispense():
         return
     count = {key: sum(r["decision"] == key for r in rows) for key in DECISIONS}
     if count["ASK"]:
-        st.warning(f"{count['ASK']} of {len(rows)} medicines need the doctor's approval. "
-                   "Do not sell them until the doctor approves.", icon=":material/warning:")
+        st.warning(f"{count['ASK']} of {len(rows)} medicines have a recorded concern. "
+                   "Contact the prescriber before dispensing.", icon=":material/warning:")
     elif count["SELL"]:
-        st.success(f"{count['SELL']} of {len(rows)} medicines can be sold.", icon=":material/verified:")
+        st.info(f"{count['SELL']} of {len(rows)} medicines have no recorded blocker. "
+                "Complete the normal pharmacist check before dispensing.")
     else:
-        st.info("None of these medicines can be sold now.", icon=":material/info:")
+        st.info("No active order is ready for review.", icon=":material/info:")
     for r in rows:
         r["rx"] = f"RX-{r['prescription_id']:05d}"
         r["pill"] = ui.neutral_pill(*DECISIONS[r["decision"]])
     ui.table(rows, [("medicine", "Medicine", "strong"), ("dose", "Dose", ""), ("frequency", "Frequency", ""),
-                    ("pill", "Sell?", "html"), ("reason", "Reason", ""), ("rx", "Prescription", ""),
+                    ("pill", "Recorded status", "html"), ("reason", "Reason", ""), ("rx", "Prescription", ""),
                     ("doctor", "Doctor", "")])
-    st.caption("Only medicines prescribed by a doctor are listed. Based on recorded alerts and allergies; "
+    st.caption("This view checks recorded alerts and linked allergies only. A clear status is not clinical clearance; "
                "the pharmacist makes the final check.")
 
 

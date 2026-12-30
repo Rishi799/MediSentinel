@@ -10,6 +10,7 @@ from app import session, ui
 conn = session.require_role("admin")
 ui.page_header("Analytics", "FDA-sourced rules, model scores, adverse-event PRR flags and "
                             "override behaviour.", eyebrow="Surveillance")
+st.caption("FDA-sourced rules were bulk-promoted for this technical demo; individual clinical review is not claimed.")
 
 SEVERITIES = ["MAJOR", "MODERATE", "MINOR"]
 SEVERITY_LABELS = [ui.SEVERITY_STYLE[s]["label"] for s in SEVERITIES]

@@ -352,7 +352,7 @@ def dispense_list(conn, patient_id):
                     WHEN i.end_date < CURRENT_DATE THEN 'Ended on ' || to_char(i.end_date, 'DD Mon YYYY')
                     WHEN a.open_alerts > 0 THEN a.open_messages
                     WHEN s.allergy IS NOT NULL THEN 'Same ingredient as allergy: ' || s.allergy
-                    WHEN a.reasons IS NOT NULL THEN 'Doctor approved: ' || a.reasons
+                    WHEN a.reasons IS NOT NULL THEN 'Doctor override recorded: ' || a.reasons
                     ELSE 'No safety alert' END AS reason
         FROM Prescription p
         JOIN Doctor d USING (doctor_id)
