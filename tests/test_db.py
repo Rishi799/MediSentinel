@@ -155,6 +155,27 @@ def test_patient_profile_shows_what_the_trigger_checks(doctor, med, new_patient)
     assert db.patient_profile(doctor, 999999) is None
 
 
+def test_duplicate_therapy_preview_matches_trigger(doctor, med, new_patient):
+    clinician = first_doctor(doctor)
+    db.create_prescription(doctor, new_patient, clinician,
+                           [{"med_id": med("Warfarin"), "dose": "5 mg", "frequency": "once daily"}])
+    brand = med("Warf")
+    preview = db.preview_duplicate_therapy(doctor, new_patient, [brand])
+    _, alerts = db.create_prescription(doctor, new_patient, clinician,
+                                       [{"med_id": brand, "dose": "5 mg", "frequency": "once daily"}])
+    assert any(a["alert_type"] == "DUPLICATE_THERAPY" for a in preview)
+    assert any(a["alert_type"] == "DUPLICATE_THERAPY" for a in alerts)
+
+
+def test_patient_and_login_creation_can_rollback_together(admin):
+    with pytest.raises(ValueError):
+        with admin.transaction():
+            patient_id = db.add_patient(admin, "Atomic Registration Test", datetime.date(1990, 1, 1),
+                                        "F", "normal", "normal")
+            db.set_patient_login(admin, patient_id, "short")
+    assert admin.execute("SELECT count(*) AS n FROM Patient WHERE full_name = 'Atomic Registration Test'").fetchone()["n"] == 0
+
+
 def test_override_appears_in_audit_trail(doctor, med, new_patient):
     _, alerts = db.create_prescription(doctor, new_patient, first_doctor(doctor),
                                        [{"med_id": med("Aspirin"), "dose": "75 mg", "frequency": "once daily"}])
@@ -188,8 +209,8 @@ def test_interactions_require_overlapping_dates_and_are_deduplicated(doctor, med
     with doctor.transaction():
         rx = doctor.execute("INSERT INTO Prescription(patient_id, doctor_id) VALUES (%s, %s) "
                             "RETURNING prescription_id", (new_patient, clinician)).fetchone()
-        doctor.execute("INSERT INTO Prescription_Item(prescription_id, med_id, start_date, end_date) "
-                       "VALUES (%s, %s, CURRENT_DATE - 30, CURRENT_DATE - 1)",
+        doctor.execute("INSERT INTO Prescription_Item(prescription_id, med_id, dose, frequency, start_date, end_date) "
+                       "VALUES (%s, %s, '5 mg', 'once daily', CURRENT_DATE - 30, CURRENT_DATE - 1)",
                        (rx["prescription_id"], warfarin))
     assert db.patient_profile(doctor, new_patient)["active_medicines"] == []
     _, alerts = db.create_prescription(doctor, new_patient, clinician, [aspirin])

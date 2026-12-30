@@ -340,7 +340,7 @@ def patient_profile(conn, patient_id):
         "SELECT condition_name FROM Patient_Condition WHERE patient_id = %s ORDER BY 1",
         (patient_id,)).fetchall()]
     patient["allergies"] = conn.execute(
-        "SELECT coalesce(m.name, a.substance) AS substance, a.reaction FROM Allergy a "
+        "SELECT a.med_id, coalesce(m.name, a.substance) AS substance, a.reaction FROM Allergy a "
         "LEFT JOIN Medication m ON m.med_id = a.med_id WHERE a.patient_id = %s ORDER BY 1",
         (patient_id,)).fetchall()
     patient["active_medicines"] = conn.execute(f"""
@@ -370,7 +370,7 @@ def get_overridden_alerts(conn, limit=50):
 def list_signals(conn, limit=20, *, search="", min_reports=None):
     """Return matching adverse-reaction signals ordered by PRR."""
     return conn.execute(
-        "SELECT m.name AS medication, s.reaction_term, s.report_count, s.prr, s.ror "
+        "SELECT m.name AS medication, s.reaction_term, s.report_count, s.prr, s.ror, s.evans_flag "
         "FROM Adverse_Signal s JOIN Medication m ON m.med_id = s.med_id "
         "WHERE (%(search)s = '' OR strpos(lower(concat_ws(' ', m.name, m.generic_name, s.reaction_term)), "
         "lower(%(search)s)) > 0) AND (%(minimum)s::int IS NULL OR s.report_count >= %(minimum)s) "
@@ -412,6 +412,38 @@ def preview_conflicts(conn, patient_id, med_ids):
         FROM Allergy a JOIN Medication m USING (med_id)
         WHERE a.patient_id = %(patient)s AND a.med_id IN (SELECT med_id FROM candidates)
         ORDER BY severity, alert_type, medication
+    """, {"meds": new_meds, "patient": patient_id}).fetchall()
+
+
+def preview_duplicate_therapy(conn, patient_id, med_ids):
+    """Preview the installed duplicate-class trigger for medicines starting today."""
+    new_meds = list(dict.fromkeys(med_id for med_id in med_ids if med_id is not None))
+    if not new_meds or patient_id is None:
+        return []
+    return conn.execute("""
+        WITH candidates AS (
+            SELECT m.med_id, m.name, nullif(btrim(m.drug_class), '') AS drug_class, picked.position
+            FROM unnest(%(meds)s::int[]) WITH ORDINALITY AS picked(med_id, position)
+            JOIN Medication m ON m.med_id = picked.med_id
+        ), regimen AS (
+            SELECT i.med_id, m.drug_class
+            FROM Prescription p JOIN Prescription_Item i USING (prescription_id)
+            JOIN Medication m USING (med_id)
+            WHERE p.patient_id = %(patient)s AND p.status = 'ACTIVE'
+              AND (i.start_date IS NULL OR i.start_date <= CURRENT_DATE)
+              AND (i.end_date IS NULL OR i.end_date >= CURRENT_DATE)
+        )
+        SELECT 'DUPLICATE_THERAPY' AS alert_type, 'MODERATE' AS severity,
+               c.name AS medication, 'Overlapping medicines in class: ' || c.drug_class AS message
+        FROM candidates c
+        WHERE c.drug_class IS NOT NULL AND EXISTS (
+            SELECT FROM regimen r WHERE r.med_id <> c.med_id
+              AND lower(btrim(r.drug_class)) = lower(c.drug_class)
+            UNION ALL
+            SELECT FROM candidates other WHERE other.position < c.position
+              AND lower(other.drug_class) = lower(c.drug_class)
+        )
+        ORDER BY c.name
     """, {"meds": new_meds, "patient": patient_id}).fetchall()
 
 

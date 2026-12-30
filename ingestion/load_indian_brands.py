@@ -1,9 +1,9 @@
-"""Add common Indian brand names as Medication rows and give them their generic's safety rules.
+"""Add common Indian brand names and copy curated generic safety rules.
 
 Doctors in India usually write brand names (Dolo 650, Ecosprin). Each brand in ingestion/indian_brands.csv
 becomes a Medication row with the catalogue generic name, and the Interaction and Contraindication rules of
-that generic are copied to the brand's med_id, so the unchanged safety trigger checks "Ecosprin + Warfarin"
-exactly like "Aspirin + Warfarin". Run after analytics/bridge.py; safe to re-run.
+that generic are copied to the brand's med_id when they are curated. FDA-derived rules must pass
+through analytics.bridge review for each brand mapping. Run after analytics/bridge.py; safe to re-run.
 
 Run:  python ingestion/load_indian_brands.py
 """
@@ -58,7 +58,8 @@ def main():
                 "       severity, mechanism, source_label_id "
                 "FROM (SELECT CASE WHEN med_id_1 = ANY(%(src)s) THEN med_id_2 ELSE med_id_1 END AS o, "
                 "             severity, mechanism, source_label_id FROM Interaction "
-                "      WHERE med_id_1 = ANY(%(src)s) OR med_id_2 = ANY(%(src)s)) r "
+                "      WHERE source_label_id IS NULL AND "
+                "            (med_id_1 = ANY(%(src)s) OR med_id_2 = ANY(%(src)s))) r "
                 "WHERE o <> %(b)s AND NOT o = ANY(%(src)s) "
                 "ORDER BY LEAST(%(b)s, o), GREATEST(%(b)s, o), "
                 "         CASE severity WHEN 'MAJOR' THEN 0 WHEN 'MODERATE' THEN 1 ELSE 2 END "
@@ -67,7 +68,7 @@ def main():
             contra += conn.execute(
                 "INSERT INTO Contraindication(med_id, condition_name, severity, source_label_id) "
                 "SELECT DISTINCT ON (lower(btrim(c.condition_name))) %(b)s, c.condition_name, c.severity, c.source_label_id "
-                "FROM Contraindication c WHERE c.med_id = ANY(%(src)s) AND NOT EXISTS ("
+                "FROM Contraindication c WHERE c.med_id = ANY(%(src)s) AND c.source_label_id IS NULL AND NOT EXISTS ("
                 "  SELECT 1 FROM Contraindication x WHERE x.med_id = %(b)s "
                 "  AND lower(btrim(x.condition_name)) = lower(btrim(c.condition_name))) "
                 "ORDER BY lower(btrim(c.condition_name)), CASE c.severity WHEN 'MAJOR' THEN 0 ELSE 1 END "

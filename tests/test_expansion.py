@@ -81,7 +81,8 @@ def database_owner():
     ("INSERT INTO patient(full_name,date_of_birth,gender) VALUES ('QA','1990-01-01','X')", psycopg.errors.CheckViolation),
     ("INSERT INTO patient(full_name,date_of_birth) VALUES (NULL,'1990-01-01')", psycopg.errors.NotNullViolation),
     ("INSERT INTO prescription(patient_id,doctor_id) VALUES (-12345,1)", psycopg.errors.ForeignKeyViolation),
-    ("INSERT INTO prescription_item(prescription_id,med_id) VALUES (1,1)", psycopg.errors.UniqueViolation),
+    ("INSERT INTO prescription_item(prescription_id,med_id,dose,frequency) "
+     "VALUES (1,1,'5 mg','once daily')", psycopg.errors.UniqueViolation),
     ("INSERT INTO interaction(med_id_1,med_id_2,severity) VALUES (2,1,'MAJOR')", psycopg.errors.CheckViolation),
     ("INSERT INTO medication(rxcui,name) VALUES ('11289','Test')", psycopg.errors.UniqueViolation),
     ("UPDATE alert_log SET risk_score=1.5 WHERE alert_id=(SELECT min(alert_id) FROM alert_log)", psycopg.errors.CheckViolation),
@@ -115,8 +116,38 @@ def test_seeded_postgres_scenarios_and_inactive_order(database_owner):
         assert alerts == []
         rx = database_owner.execute("INSERT INTO prescription(patient_id,doctor_id,status) VALUES (%s,1,'STOPPED') "
                            "RETURNING prescription_id", (person,)).fetchone()["prescription_id"]
-        database_owner.execute("INSERT INTO prescription_item(prescription_id,med_id) VALUES (%s,2)", (rx,))
+        database_owner.execute("INSERT INTO prescription_item(prescription_id,med_id,dose,frequency) "
+                               "VALUES (%s,2,'75 mg','once daily')", (rx,))
         assert db.get_active_alerts(database_owner, person) == []
+
+
+def test_fda_rule_requires_review_before_promotion(database_owner):
+    if not database_owner.execute(
+        "SELECT to_regclass('ms_ext.unreviewed_interaction_archive') IS NOT NULL AS ready"
+    ).fetchone()["ready"]:
+        pytest.skip("Apply the rule review gate migration")
+    with database_owner.transaction(force_rollback=True):
+        with pytest.raises(psycopg.errors.CheckViolation), database_owner.transaction():
+            database_owner.execute("""
+                INSERT INTO interaction(med_id_1,med_id_2,severity,source_label_id)
+                VALUES (1,10,'MODERATE','qa-review-gate')
+            """)
+        candidate = database_owner.execute("""
+            INSERT INTO ms_ext.rule_review
+                (kind,med_id,other_med_id,severity,confidence,source_label_id,source,license)
+            VALUES ('interaction',1,10,'MODERATE',1,'qa-review-gate','QA','Test')
+            RETURNING rule_id
+        """).fetchone()["rule_id"]
+        assert database_owner.execute(
+            "SELECT ms_ext.review_rule(%s,'APPROVED') AS ok", (candidate,)
+        ).fetchone()["ok"]
+        assert database_owner.execute(
+            "SELECT ms_ext.promote_rule(%s) AS ok", (candidate,)
+        ).fetchone()["ok"]
+        assert database_owner.execute("""
+            SELECT count(*) AS n FROM interaction
+            WHERE med_id_1=1 AND med_id_2=10 AND source_label_id='qa-review-gate'
+        """).fetchone()["n"] == 1
 
 
 def test_dose_duplicate_therapy_and_review_gate(database_owner):
