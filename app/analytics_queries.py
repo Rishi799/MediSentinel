@@ -51,6 +51,18 @@ def alert_totals(conn):
     """).fetchone()
 
 
+def prescription_alert_outcomes(conn):
+    """How many saved prescriptions produced at least one recorded safety alert."""
+    return conn.execute("""
+        SELECT count(*) AS total,
+               count(*) FILTER (WHERE EXISTS (
+                   SELECT 1 FROM Prescription_Item i JOIN Alert_Log a USING (item_id)
+                   WHERE i.prescription_id = p.prescription_id
+               )) AS with_alert
+        FROM Prescription p
+    """).fetchone()
+
+
 def learned_by_severity(conn):
     return conn.execute("""
         WITH learned AS (
